@@ -1,6 +1,7 @@
 """Stream 业务编排：IMDb ID → MetaProvider 元数据 → 网盘搜索 → 匹配 → Stremio Stream。"""
 import json
 import logging
+import re
 
 from . import config, db, settings
 from .name_parser import parser as name_parser
@@ -9,6 +10,8 @@ from .meta.base import VideoMeta
 from .matcher import MovieMatcher, episode_of, parse
 from .providers.base import CloudDriveProvider, CloudFile, ProviderAuthError, ProviderError
 from .providers.quark import QuarkDriveProvider
+from .play_urls.client import format_label
+from .play_urls.service import PlayUrlService
 
 # ---------- 向后兼容：模块级 fetch_meta 包装（测试 monkeypatch 依赖此符号） ----------
 async def fetch_meta(source_id: str, vtype: str, db_path: str | None = None,
@@ -26,6 +29,42 @@ _STATUS_TEXT = {
     "FAILED": "转存失败",
     "EXPIRED": "任务超时或失效",
 }
+
+
+# drpys 直链可带的元数据（接口字段 + 可达性探测字段），按展示优先级排列
+_DRPYS_META_LABELS = (
+    ("quality", "清晰度/备注"),
+    ("duration", "时长"),
+    ("size", "大小"),
+    ("format", "格式"),
+    ("year", "年份"),
+    ("area", "地区"),
+    ("type", "类型"),
+    ("language", "语言"),
+)
+
+
+def _drpys_meta_line(link: dict) -> str:
+    """合并 drpys 接口元数据与 HTTP 探测元数据；没有可用字段时返回空串。"""
+    meta: dict = dict(link.get("meta") or {})
+    check = link.get("check")
+    if isinstance(check, dict):
+        meta.update(check.get("meta") or {})
+    # 兼容旧缓存里的原始 MIME：转成友好名，未知值不展示
+    raw_format = meta.pop("content_type", None)
+    if "format" not in meta and raw_format:
+        label = format_label(raw_format)
+        if label:
+            meta["format"] = label
+    parts = []
+    for key, label in _DRPYS_META_LABELS:
+        value = meta.get(key)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        text = str(value).strip()
+        if text:
+            parts.append(f"{label}：{text}")
+    return "元数据：" + " · ".join(parts) if parts else ""
 
 
 def _spec_emoji_line(info) -> str:
@@ -84,12 +123,20 @@ class StreamService:
 
     async def _get_streams_impl(self, vtype: str, video_id: str, cookie: str,
                                 user_id: str | None = None) -> tuple[list[dict], str]:
-        if not cookie:
-            return [], "未绑定网盘 Cookie，请在控制面板绑定"
         imdb_id, season, episode = parse_video_id(video_id)
+        if not cookie and not self._drpys_available():
+            # 无 Cookie 且 drpys 不可用时，不做任何外部请求（TMDB/网盘都不查）
+            return [], "未绑定网盘 Cookie，请在控制面板绑定"
         meta = await fetch_meta(imdb_id, vtype, self.db_path)
         if meta is None or not meta.title:
             return [], f"TMDB 未收录 {video_id}"
+        if not cookie:
+            # 无网盘 Cookie 时仍返回 drpys 直链；绑定引导由路由层附加
+            streams, reason = await self._with_drpys(
+                [], meta, vtype, season, episode, "未绑定网盘 Cookie，仅提供 drpys 直链")
+            if not streams:
+                reason = "未找到可播放的 drpys 直链；绑定网盘 Cookie 可搜索个人资源"
+            return streams, reason
         provider = self.create_provider(cookie, user_id=user_id or "")
         try:
             return await self._streams_for(provider, meta, vtype, video_id,
@@ -117,7 +164,8 @@ class StreamService:
         files = await self._search_all(provider, meta, video_id, user_id)
         if not files:
             reason = f"网盘未搜索到“{meta.title}”"
-            return self._with_guidance(vtype, video_id, reason, user_id), reason
+            result = self._with_guidance(vtype, video_id, reason, user_id)
+            return await self._with_drpys(result, meta, vtype, season, episode, reason)
         best = self.matcher.best(files, meta, season, episode)
         if best is not None:
             resource = await provider.get_play_resource(best.file)
@@ -132,7 +180,116 @@ class StreamService:
         cands = self.matcher.match(files, meta, season, episode)
         detail = "；".join(f"{c.file.name}({c.score})" for c in cands[:3]) or "无候选"
         reason = f"置信度不足，暂不返回流（候选: {detail}）"
-        return self._with_guidance(vtype, video_id, reason, user_id), reason
+        result = self._with_guidance(vtype, video_id, reason, user_id)
+        return await self._with_drpys(result, meta, vtype, season, episode, reason)
+
+    # ---- drpys 直链兜底（网盘未命中 / 置信度不足）----
+
+    def _drpys_available(self) -> bool:
+        """未配置 drpys 凭据时不产生任何外部请求。"""
+        return bool(settings.get("DRPYS_ENABLED")
+                    and settings.get("DRPYS_IN_STREMIO")
+                    and settings.get("DRPYS_API_PWD"))
+
+    async def _with_drpys(self, guidance: list[dict], meta: VideoMeta,
+                          vtype: str, season: int | None, episode: int | None,
+                          reason: str) -> tuple[list[dict], str]:
+        """把 drpys 直链插在引导流之前；失败/无匹配时完全不改变原结果。"""
+        streams = await self._drpys_streams(meta, vtype, season, episode)
+        if not streams:
+            return guidance, reason
+        return streams + guidance, f"{reason}；已附加 {len(streams)} 条 drpys 直链"
+
+    @staticmethod
+    def _drpys_episode_match(link: dict, season: int | None,
+                             episode: int | None) -> bool:
+        """剧集严格过滤：拿不到集号或集号冲突时不返回，避免播错集。"""
+        names = [str(link.get("play_title") or ""), str(link.get("title") or "")]
+        infos = [name_parser.parse(name) for name in names if name]
+        if episode is not None:
+            episodes = [info.episode for info in infos if info.episode is not None]
+            if not episodes or any(value != episode for value in episodes):
+                return False
+        if season is not None:
+            seasons = [info.season for info in infos if info.season is not None]
+            if seasons and any(value != season for value in seasons):
+                return False
+        return True
+
+    async def _drpys_streams(self, meta: VideoMeta, vtype: str,
+                             season: int | None, episode: int | None) -> list[dict]:
+        """用 TMDB 双语名取直链并转换为 Stremio Stream。"""
+        if not self._drpys_available():
+            return []
+        seen: set = set()
+        keywords: list = []
+        for value in (meta.name_zh, meta.title, meta.name_en):
+            key = re.sub(r"\s+", "", str(value or "")).lower()
+            if value and key and key not in seen:
+                seen.add(key)
+                keywords.append(value)
+        want = max(1, int(settings.get("DRPYS_STREAM_LINKS")))
+        do_check = bool(settings.get("DRPYS_CHECK"))
+        try:
+            result = await PlayUrlService(self.db_path).search_many(
+                keywords[:2],
+                limit=min(max(1, int(settings.get("DRPYS_LIMIT"))), 3),
+                max_links=want * 3,
+                check=do_check,
+                check_all=do_check,   # 逐条检查，避免同源抽样把 530 误判为通过
+                only_ok=do_check,     # 只放行检查通过的链接（530/403/跳过一律排除）
+                playable_only=True,   # magnet/push 等非 http(s) 源不占 Stremio 配额
+            )
+        except Exception as exc:
+            log.warning("drpys 兜底取链失败：%s", exc)
+            return []
+        streams: list[dict] = []
+        for link in result.get("links", []):
+            url = str(link.get("url") or "")
+            if not url.lower().startswith(("http://", "https://")):
+                continue
+            check = link.get("check")
+            # 双层防御：即使上游只做了抽样检查或缓存命中，也不把失败链接交给播放器
+            if do_check and (not isinstance(check, dict) or check.get("ok") is not True):
+                continue
+            if vtype == "series" and not self._drpys_episode_match(
+                    link, season, episode):
+                continue
+            source = str(link.get("source") or "drpys")
+            movie = str(link.get("title") or "")       # drpys 实际匹配到的片名
+            play_title = str(link.get("play_title") or "")
+            expected = str(meta.title or meta.name_zh or meta.name_en or "")
+            lines = [f"drpys · {source}"]
+            if movie:
+                lines.append(f"影片：{movie}")
+            # 同时展示期望片名，方便用户识别“搜错片”的流（中英文名均可能命中）
+            if expected and expected.lower() != movie.lower():
+                lines.append(f"TMDB：{expected}")
+            if play_title and play_title != movie:
+                lines.append(f"分集：{play_title}")
+            if link.get("play_from"):
+                lines.append(f"线路：{link['play_from']}")
+            # 可达性只用于服务端过滤，不向用户展示（检查状态仍保留在 API 的 check 字段）
+            meta_line = _drpys_meta_line(link)
+            if meta_line:
+                lines.append(meta_line)
+            stream_title = movie or play_title
+            if movie and play_title and play_title != movie:
+                stream_title = f"{movie} · {play_title}"
+            streams.append({
+                "url": url,
+                "name": f"drpys · {source}"[:80],
+                "title": stream_title[:200],
+                "description": "\n".join(lines),
+                "behaviorHints": {
+                    "notWebReady": True,
+                    "bingeGroup": f"drpys-{source}-{link.get('title') or ''}"[:120],
+                    "proxyHeaders": {"request": link.get("headers") or {}},
+                },
+            })
+            if len(streams) >= want:
+                break
+        return streams
 
     def _resolve_fid_from_tasks(self, vtype: str, imdb_id: str,
                                 season: int | None, episode: int | None,

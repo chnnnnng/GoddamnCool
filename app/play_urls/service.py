@@ -1,0 +1,315 @@
+"""drpys 直链取链编排：拉源 → 并发搜索 → 详情/播放解析 → 直链过滤 → 可选检查。
+
+对外由 HTTP API 与 StreamService 兜底共用；所有外部凭据只在本层使用。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+
+import httpx
+
+from .. import config, db, settings
+from . import client as dc
+from .models import DirectPlayLink
+
+log = logging.getLogger(__name__)
+
+DEFAULT_HEADERS = {
+    "User-Agent": "GoddamnCool-play-finder/1.0",
+    "Accept": "application/json",
+}
+
+
+def _as_list(value) -> list:
+    """字符串按单值处理，避免把字符串逐字符拆开。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    return [value]
+
+
+def _link_meta_value(link: dict, key: str):
+    """合并 link.meta 与 check.meta，后者（HTTP 探测）优先。"""
+    meta: dict = dict(link.get("meta") or {})
+    check = link.get("check")
+    if isinstance(check, dict):
+        meta.update(check.get("meta") or {})
+    return meta.get(key)
+
+
+def sort_links(links: list, keywords) -> list:
+    """展示顺序：匹配度（小=准）→ 大小（大优先）→ 时长（长优先）。"""
+    words = [str(word or "") for word in keywords if str(word or "").strip()]
+    return sorted(links, key=lambda link: (
+        min(dc.title_score(str(link.get("title") or ""), word) for word in words)
+        if words else 3,
+        -dc.parse_size(_link_meta_value(link, "size")),
+        -dc.parse_duration(_link_meta_value(link, "duration")),
+    ))
+
+
+class PlayUrlService:
+    """drpys 取链服务。
+
+    client_factory 仅供测试注入 httpx.MockTransport；签名为
+    factory(*, timeout, follow_redirects, headers) -> httpx.AsyncClient。
+    """
+
+    def __init__(self, db_path: str | None = None, client_factory=None):
+        self.db_path = db_path or config.DB_PATH
+        self._client_factory = client_factory
+
+    def _new_client(self, *, timeout: float, follow_redirects: bool = True,
+                    headers: dict | None = None) -> httpx.AsyncClient:
+        merged = dict(DEFAULT_HEADERS)
+        if headers:
+            merged.update(headers)
+        kwargs = {"timeout": httpx.Timeout(timeout),
+                  "follow_redirects": follow_redirects, "headers": merged}
+        if self._client_factory:
+            return self._client_factory(**kwargs)
+        return httpx.AsyncClient(**kwargs)
+
+    def configured(self) -> bool:
+        """是否具备调用条件（总开关 + 地址 + API 密码）。"""
+        return bool(settings.get("DRPYS_ENABLED")
+                    and settings.get("DRPYS_BASE_URL")
+                    and settings.get("DRPYS_API_PWD"))
+
+    @staticmethod
+    def _finalize(result: dict, only_ok: bool, keyword: str) -> dict:
+        if only_ok:
+            result["links"] = [
+                link for link in result["links"]
+                if isinstance(link.get("check"), dict)
+                and link["check"].get("ok") is True
+            ]
+        result["links"] = sort_links(result["links"], [keyword])
+        return result
+
+    async def _fetch_all_sites(self, client: httpx.AsyncClient, host: str,
+                               pwd: str, admin_user: str, admin_pass: str,
+                               timeout: float, subs: list) -> tuple[list, list]:
+        sites: list = []
+        seen: set = set()
+        errors: list = []
+        for sub in subs or [""]:
+            try:
+                fetched = await dc.fetch_sites(client, host, pwd, admin_user,
+                                               admin_pass, timeout, sub)
+            except Exception as exc:
+                errors.append(f"订阅码 {sub} 拉取源列表失败：{exc}" if sub
+                              else f"拉取源列表失败：{exc}")
+                continue
+            for site in fetched:
+                key = (site.get("api"), dc.normalize_extend(site.get("ext")),
+                       site.get("name"), site.get("key"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                sites.append(site)
+        return sites, errors
+
+    async def search(self, keyword: str, *, sources=None, subs=None,
+                     limit: int | None = None, source_item_limit: int | None = None,
+                     max_links: int | None = None,
+                     check: bool | None = None, only_ok: bool = False,
+                     check_all: bool = False, timeout: float | None = None,
+                     max_sites: int | None = None, workers: int | None = None,
+                     use_cache: bool = True,
+                     playable_only: bool = False) -> dict:
+        """按一个关键词取直链。
+
+        limit 只限制有效源数量；source_item_limit 单独限制单源进一步抓取的
+        搜索命中条目数（例如一部剧的不同季）。playable_only 只给 Stremio
+        兜底用：排除 magnet/push 等播放器用不了的链接，且这类源不算有效源。
+
+        返回 {"keyword", "links", "sources", "errors", "checked_sources"}；
+        links 为可直接播放的 dict（含 headers / check）。
+        """
+        limit = int(limit if limit is not None else settings.get("DRPYS_LIMIT"))
+        source_item_limit = int(source_item_limit if source_item_limit is not None
+                                else settings.get("DRPYS_SOURCE_ITEM_LIMIT"))
+        max_links = int(max_links if max_links is not None
+                        else settings.get("DRPYS_MAX_LINKS"))
+        timeout = float(timeout if timeout is not None
+                        else settings.get("DRPYS_TIMEOUT"))
+        max_sites = int(max_sites if max_sites is not None
+                        else settings.get("DRPYS_MAX_SITES"))
+        workers = int(workers if workers is not None
+                      else settings.get("DRPYS_WORKERS"))
+        check = bool(check if check is not None else settings.get("DRPYS_CHECK"))
+        check_timeout = float(settings.get("DRPYS_CHECK_TIMEOUT"))
+        if (min(limit, source_item_limit, max_links, workers) <= 0
+                or timeout <= 0 or check_timeout <= 0):
+            raise ValueError(
+                "limit/source-item-limit/max-links/workers/timeout/check-timeout 必须大于 0")
+        if max_sites < 0:
+            raise ValueError("max-sites 不能小于 0")
+
+        source_keys = dc.parse_sources(_as_list(sources))
+        sub_codes = dc.parse_subs(_as_list(subs))
+        ttl = float(settings.get("DRPYS_CACHE_TTL"))
+        normalized_keyword = re.sub(r"\s+", "", keyword).lower()
+        # v5：单源抓取条目数从 DRPYS_LIMIT 解耦，旧缓存的抓取范围不同
+        cache_key = (f"drpys:v5:{normalized_keyword}"
+                     f"|{','.join(source_keys)}|{','.join(sub_codes)}"
+                     f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
+                     f"|p{int(playable_only)}")
+        if use_cache and ttl > 0:
+            cached = db.get_cache(self.db_path, cache_key)
+            if isinstance(cached, dict):
+                log.info("drpys 取链命中缓存：%s", keyword)
+                return self._finalize(cached, only_ok, keyword)
+
+        result = {"keyword": keyword, "links": [], "sources": [],
+                  "errors": [], "checked_sources": 0}
+        started = time.monotonic()
+        host = str(settings.get("DRPYS_BASE_URL") or "").rstrip("/")
+        pwd = str(settings.get("DRPYS_API_PWD") or "")
+        admin_user = str(settings.get("DRPYS_ADMIN_USER") or "")
+        admin_pass = str(settings.get("DRPYS_ADMIN_PASS") or "")
+        admin_auth = (admin_user, admin_pass) if admin_user else None
+        try:
+            if not host or not pwd:
+                result["errors"].append("drpys 未配置（需要 DRPYS_BASE_URL 与 DRPYS_API_PWD）")
+            else:
+                async with self._new_client(timeout=timeout) as client:
+                    sites, fetch_errors = await self._fetch_all_sites(
+                        client, host, pwd, admin_user, admin_pass, timeout, sub_codes)
+                    result["errors"].extend(fetch_errors)
+                    if source_keys:
+                        sites = [
+                            site for site in sites
+                            if any(key in json.dumps(site, ensure_ascii=False).lower()
+                                   for key in source_keys)
+                        ]
+                    else:
+                        sites = [site for site in sites if site.get("searchable")]
+                        if max_sites:
+                            sites = sites[:max_sites]
+                    if not sites:
+                        result["errors"].append("没有匹配的可用 drpys 源")
+                    else:
+                        links: list[DirectPlayLink] = []
+                        success_sources: list[str] = []
+                        caps = dc.link_caps(max_links, limit)
+                        # 按 /config 顺序分批并发，保证服务端可用度排序生效
+                        sem = asyncio.Semaphore(workers)
+
+                        async def search_site(site):
+                            async with sem:
+                                return await dc.search_one(client, site, keyword, timeout)
+
+                        for start in range(0, len(sites), workers):
+                            batch = sites[start:start + workers]
+                            outcomes = await asyncio.gather(
+                                *(search_site(site) for site in batch))
+                            for name, api, extend, items, error, resp_headers in outcomes:
+                                if error:
+                                    result["errors"].append(f"{name} 搜索失败：{error}")
+                                candidates = dc.build_source_candidates(
+                                    items, keyword, name, api, extend, resp_headers)
+                                if not candidates:
+                                    continue
+                                index = len(success_sources)
+                                cap = caps[index] if index < len(caps) else 1
+                                remaining = max_links - len(links)
+                                cap = min(cap, remaining)
+                                if cap <= 0:
+                                    continue
+                                source_links = await dc.collect_source_links(
+                                    client, candidates, timeout, cap,
+                                    item_limit=source_item_limit,
+                                    playable_only=playable_only)
+                                if not source_links:
+                                    continue
+                                success_sources.append(name)
+                                links.extend(source_links[:max(0, max_links - len(links))])
+                                if len(success_sources) >= limit:
+                                    break
+                            if len(success_sources) >= limit:
+                                break
+                        result["links"] = [link.to_dict() for link in links]
+                        result["sources"] = success_sources
+
+                        if links and settings.get("DRPYS_REPORT_USAGE"):
+                            try:
+                                await dc.report_source_usage(
+                                    client, host, sorted(set(success_sources)),
+                                    timeout, admin_auth)
+                            except Exception as exc:
+                                log.info("drpys 源可用度上报失败（不影响取链）：%s", exc)
+
+                if check and result["links"]:
+                    async with self._new_client(timeout=check_timeout,
+                                                follow_redirects=False) as check_client:
+                        check_items = [DirectPlayLink(**link)
+                                       for link in result["links"]]
+                        if check_all:
+                            # Stremio 兜底：少量流逐条检查，绝不让同源的另一条坏链漏过
+                            result["checked_sources"] = await dc.check_links(
+                                check_client, check_items, check_timeout)
+                        else:
+                            result["checked_sources"] = await dc.check_links_by_source(
+                                check_client, check_items, check_timeout)
+                        result["links"] = [link.to_dict() for link in check_items]
+        except Exception as exc:
+            log.warning("drpys 取链失败：%s", exc)
+            result["errors"].append(f"drpys 取链失败：{exc}")
+
+        db.record_api_call(
+            self.db_path, kind="drpys", endpoint="search",
+            duration_ms=int((time.monotonic() - started) * 1000),
+            success=bool(result["links"]),
+            error="；".join(result["errors"])[:200],
+            meta={"keyword": keyword[:50], "sources": len(result["sources"]),
+                  "links": len(result["links"])})
+        if use_cache and ttl > 0 and result["links"]:
+            db.set_cache(self.db_path, cache_key, result, ttl)
+        return self._finalize(result, only_ok, keyword)
+
+    async def search_many(self, keywords: list, **kwargs) -> dict:
+        """多个关键词依次取链并去重合并（Stremio 双语名场景）。"""
+        unique: list = []
+        seen: set = set()
+        for kw in keywords or []:
+            kw = str(kw or "").strip()
+            if not kw:
+                continue
+            key = re.sub(r"\s+", "", kw).lower()
+            if key not in seen:
+                seen.add(key)
+                unique.append(kw)
+        max_links = int(kwargs.pop("max_links", None) or settings.get("DRPYS_MAX_LINKS"))
+        limit = int(kwargs.pop("limit", None) or settings.get("DRPYS_LIMIT"))
+        merged = {"keyword": unique[0] if unique else "",
+                  "links": [], "sources": [], "errors": [], "checked_sources": 0}
+        seen_urls: set = set()
+        for kw in unique[:3]:
+            if len(merged["links"]) >= max_links or len(merged["sources"]) >= limit:
+                break
+            part = await self.search(
+                kw, max_links=max_links - len(merged["links"]),
+                limit=max(1, limit - len(merged["sources"])), **kwargs)
+            for link in part["links"]:
+                if link.get("url") in seen_urls:
+                    continue
+                seen_urls.add(link.get("url"))
+                merged["links"].append(link)
+            for source in part["sources"]:
+                if source not in merged["sources"]:
+                    merged["sources"].append(source)
+            for error in part["errors"]:
+                if error not in merged["errors"]:
+                    merged["errors"].append(error)
+            merged["checked_sources"] += part.get("checked_sources", 0)
+        merged["links"] = sort_links(merged["links"], unique)[:max_links]
+        return merged

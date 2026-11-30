@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from . import config, db, settings
 from .admin_routes import router as admin_router
 from .auth_routes import router as auth_router
+from .play_url_routes import router as play_url_router
 from .search_routes import router as candidate_router
 from .stremio_routes import router as stremio_router
 from .transfer_worker import TransferWorker
@@ -39,6 +40,7 @@ class NoStoreStaticFiles(StaticFiles):
 app.include_router(stremio_router)
 app.include_router(web_router)
 app.include_router(candidate_router)
+app.include_router(play_url_router)
 app.include_router(auth_router)
 app.include_router(user_router)
 app.include_router(admin_router)

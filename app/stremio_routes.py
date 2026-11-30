@@ -1,7 +1,8 @@
 """Stremio 协议端点：每用户专属 Add-on /s/{stream_token}/...。
 
-注册用户在控制面板获取专属 Add-on 地址，播放/搜索/转存均使用该用户自己
-绑定的网盘 Cookie，任务按用户隔离。
+注册用户在控制面板获取专属 Add-on 地址；已绑定 Cookie 时用用户自己的网盘
+播放/搜索/转存，任务按用户隔离；未绑定 Cookie 时不阻断 drpys 直链兜底，
+绑定引导流附在直链之后。
 """
 from urllib.parse import quote
 
@@ -41,6 +42,18 @@ def _stream_response(streams: list[dict], status: str) -> JSONResponse:
     )
 
 
+def _binding_guide() -> list[dict]:
+    """未绑定 Cookie 时附在 drpys 直链之后的引导流（不阻塞直链播放）。"""
+    if not config.BASE_URL:
+        return []
+    return [{
+        "name": f"{config.APP_NAME}\n未绑定网盘",
+        "title": "请先绑定你的夸克网盘 Cookie",
+        "description": "登录控制面板绑定个人网盘 Cookie 后即可播放",
+        "externalUrl": f"{config.BASE_URL}/panel",
+    }]
+
+
 @router.get("/s/{stream_token}/manifest.json")
 async def user_manifest(stream_token: str):
     user = db.get_user_by_stream_token(config.DB_PATH, stream_token)
@@ -67,17 +80,6 @@ async def user_stream(stream_token: str, vtype: str, video_id: str, request: Req
         cookie = cookie.replace("%2B", "+")
         if any(x in ua.lower() for x in ["nuvio", "android tv", "androidtv"]):
             cookie = cookie.replace("+", "%2B")
-    if not cookie:
-        # 未绑定 Cookie 时严格隔离：直接给绑定引导
-        guide = []
-        if config.BASE_URL:
-            guide = [{
-                "name": f"{config.APP_NAME}\n未绑定网盘",
-                "title": "请先绑定你的夸克网盘 Cookie",
-                "description": "登录控制面板绑定个人网盘 Cookie 后即可播放",
-                "externalUrl": f"{config.BASE_URL}/panel",
-            }]
-        return _stream_response(guide, "未绑定网盘 Cookie，请在控制面板绑定")
     # Lite 用户每日 Stremio 在线播放配额（Pro/管理员不限）
     if user["role"] != "admin" and user["tier"] != "pro":
         slimit = settings.get("LITE_DAILY_STREAMING_LIMIT")
@@ -88,4 +90,12 @@ async def user_stream(stream_token: str, vtype: str, video_id: str, request: Req
         vtype, video_id, cookie=cookie, user_id=user["id"])
     if streams:  # 命中可用流计一次播放（面板统计展示）
         db.incr_play_count(config.DB_PATH, user["id"])
+    if not cookie:
+        # 未绑定 Cookie 不再阻断 drpys 直链；引导流附在后面供用户选择绑定
+        guide = _binding_guide()
+        if not streams and not service._drpys_available():
+            # drpys 已启用但暂时没找到可播放直链时，保留具体原因，
+            # 避免错误地暗示“必须登录网盘才有流”。
+            status = "未绑定网盘 Cookie，请在控制面板绑定"
+        streams = streams + guide
     return _stream_response(streams, status)

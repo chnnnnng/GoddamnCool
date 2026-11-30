@@ -96,6 +96,29 @@ LLM_MODEL: str = os.environ.get("LLM_MODEL", "")
 LLM_REVIEW_TOP_N: int = int(os.environ.get("LLM_REVIEW_TOP_N", "10"))
 LLM_DEEPPARSE_TOP_N: int = int(os.environ.get("LLM_DEEPPARSE_TOP_N", "3"))
 
+# drpys 直链取链：外部 drpys 服务（/config → 搜索 → detail → play）提供可直接播放的链接。
+# 凭据只在服务端使用，绝不回传前端；未配置 DRPYS_API_PWD 时 Stremio 兜底自动跳过。
+DRPYS_ENABLED: bool = os.environ.get("DRPYS_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+DRPYS_IN_STREMIO: bool = os.environ.get("DRPYS_IN_STREMIO", "1").lower() in ("1", "true", "yes", "on")
+DRPYS_BASE_URL: str = os.environ.get("DRPYS_BASE_URL", "http://127.0.0.1:5757").rstrip("/")
+DRPYS_API_PWD: str = os.environ.get("DRPYS_API_PWD", "")
+DRPYS_ADMIN_USER: str = os.environ.get("DRPYS_ADMIN_USER", "admin")
+DRPYS_ADMIN_PASS: str = os.environ.get("DRPYS_ADMIN_PASS", "")
+DRPYS_MAX_SITES: int = int(os.environ.get("DRPYS_MAX_SITES", "30"))
+DRPYS_WORKERS: int = int(os.environ.get("DRPYS_WORKERS", "8"))
+DRPYS_TIMEOUT: float = float(os.environ.get("DRPYS_TIMEOUT", "20"))
+# DRPYS_LIMIT 只限制“有效源”数量；单源搜索条目数由 DRPYS_SOURCE_ITEM_LIMIT 单独限制
+DRPYS_LIMIT: int = int(os.environ.get("DRPYS_LIMIT", "5"))
+DRPYS_SOURCE_ITEM_LIMIT: int = int(os.environ.get("DRPYS_SOURCE_ITEM_LIMIT", "6"))
+DRPYS_MAX_LINKS: int = int(os.environ.get("DRPYS_MAX_LINKS", "20"))
+DRPYS_CHECK: bool = os.environ.get("DRPYS_CHECK", "0").lower() in ("1", "true", "yes", "on")
+DRPYS_CHECK_TIMEOUT: float = float(os.environ.get("DRPYS_CHECK_TIMEOUT", "10"))
+DRPYS_REPORT_USAGE: bool = os.environ.get("DRPYS_REPORT_USAGE", "1").lower() in ("1", "true", "yes", "on")
+# 直链有时效性，缓存默认只有 5 分钟（0 关闭）
+DRPYS_CACHE_TTL: float = float(os.environ.get("DRPYS_CACHE_TTL", "300"))
+# Stremio 未命中网盘时最多追加几条 drpys 直链
+DRPYS_STREAM_LINKS: int = int(os.environ.get("DRPYS_STREAM_LINKS", "3"))
+
 # API 调用详细日志（admin 查看完整 request/response 时用）
 # False=关闭, meta 只存 kind/endpoint/success 等基础字段；True=存完整 prompt+response 摘要
 API_LOG_DETAILS: bool = os.environ.get("API_LOG_DETAILS", "false").lower() in ("1", "true", "yes", "on")

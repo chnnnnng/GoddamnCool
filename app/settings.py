@@ -35,6 +35,23 @@ EDITABLE: dict[str, type] = {
     "LLM_REVIEW_TOP_N": int,          # REVIEW 阶段最多送几个 alive 候选给 AI（按匹配度降序）
     "LLM_DEEPPARSE_TOP_N": int,          # DEEPPARSE 阶段最多解析几个 keep=true 候选（按 AI 评分降序）
     "API_LOG_DETAILS": bool,             # 开启 API 调用完整 request/response 日志
+    "DRPYS_ENABLED": bool,               # drpys 直链取链总开关
+    "DRPYS_IN_STREMIO": bool,            # 网盘未命中时是否追加 drpys 直链到 Stremio
+    "DRPYS_BASE_URL": str,               # drpys 服务地址
+    "DRPYS_API_PWD": str,                # drpys API 密码（服务端专用，回显打码）
+    "DRPYS_ADMIN_USER": str,             # drpys 管理用户名（源可用度上报用）
+    "DRPYS_ADMIN_PASS": str,             # drpys 管理密码（回显打码）
+    "DRPYS_MAX_SITES": int,              # 不指定源时最多搜索多少个源（0=全部）
+    "DRPYS_WORKERS": int,                # 并发搜索线程/协程数
+    "DRPYS_TIMEOUT": float,              # 单次请求超时秒数
+    "DRPYS_LIMIT": int,                  # 最多从多少个源获取有效直链（源数量，不是搜索条目数）
+    "DRPYS_SOURCE_ITEM_LIMIT": int,      # 单源最多对多少个搜索命中条目抓详情/播放地址
+    "DRPYS_MAX_LINKS": int,              # 最多输出多少条直链
+    "DRPYS_CHECK": bool,                 # 是否做 HEAD/GET 可达性检查
+    "DRPYS_CHECK_TIMEOUT": float,        # 可达性检查超时秒数
+    "DRPYS_REPORT_USAGE": bool,          # 是否上报源可用度
+    "DRPYS_CACHE_TTL": float,            # 直链缓存秒数（0 关闭）
+    "DRPYS_STREAM_LINKS": int,           # Stremio 兜底最多追加几条直链
 }
 
 # 允许留空的字符串配置（留空含义见 META）
@@ -42,7 +59,9 @@ _ALLOW_EMPTY = {"TRANSFER_DIR", "PANSOU_BASE_URL",
                 "PANSOU_USERNAME", "PANSOU_PASSWORD",
                 "TMDB_API_KEY",
                 "ADDON_DESCRIPTION", "ADDON_ICON",
-                "LLM_API_BASE", "LLM_API_KEY", "LLM_MODEL"}
+                "LLM_API_BASE", "LLM_API_KEY", "LLM_MODEL",
+                 "DRPYS_BASE_URL", "DRPYS_API_PWD",
+                 "DRPYS_ADMIN_USER", "DRPYS_ADMIN_PASS"}
 
 # 管理页展示用中文说明
 SETTINGS_META: dict[str, str] = {
@@ -71,6 +90,23 @@ SETTINGS_META: dict[str, str] = {
     "LLM_REVIEW_TOP_N": "AI 精选阶段 1：最多送几个 alive 候选给 AI 做概要甄选（按匹配度降序，默认 10）",
     "LLM_DEEPPARSE_TOP_N": "AI 精选阶段 2：AI 评分后最多选几个 keep=true 候选做详细文件名解析（默认 3）",
     "API_LOG_DETAILS": "API 调用日志：开启后在 admin 「最近 30 条」里可查看完整 request/response（默认关闭，节省存储空间）",
+    "DRPYS_ENABLED": "drpys 直链取链总开关（关闭后 API 与 Stremio 兜底均不可用）",
+    "DRPYS_IN_STREMIO": "网盘未命中时是否把 drpys 直链作为播放源追加到 Stremio（需配置 API 密码）",
+    "DRPYS_BASE_URL": "drpys 服务地址（如 http://127.0.0.1:5757；留空禁用）",
+    "DRPYS_API_PWD": "drpys API 密码（服务端专用，保存后回显打码；留空则整个直链能力禁用）",
+    "DRPYS_ADMIN_USER": "drpys 管理用户名（仅用于上报源可用度）",
+    "DRPYS_ADMIN_PASS": "drpys 管理密码（仅用于上报源可用度，回显打码）",
+    "DRPYS_MAX_SITES": "最多搜索多少个 drpys 源（0 表示全部）",
+    "DRPYS_WORKERS": "drpys 搜索并发数",
+    "DRPYS_TIMEOUT": "drpys 单次请求超时秒数",
+    "DRPYS_LIMIT": "最多从多少个 drpys 源获取有效直链（只限制源数量；达到该数量即停止搜后续源）",
+    "DRPYS_SOURCE_ITEM_LIMIT": "单个源搜索命中条目数上限（如一部剧的不同季只对前 N 条抓详情/播放地址；与 DRPYS_LIMIT 无关）",
+    "DRPYS_MAX_LINKS": "单次取链最多输出多少条直链",
+    "DRPYS_CHECK": "是否对同源代表链接做 HEAD/GET 可达性检查（服务端探测，会拦截私网地址）",
+    "DRPYS_CHECK_TIMEOUT": "可达性检查超时秒数",
+    "DRPYS_REPORT_USAGE": "是否把产出直链的源上报 drpys 供排序（失败不影响取链）",
+    "DRPYS_CACHE_TTL": "直链缓存秒数（默认 300；直链有时效性，0 表示关闭）",
+    "DRPYS_STREAM_LINKS": "Stremio 兜底最多追加几条 drpys 直链",
 }
 
 _cache: dict = {}

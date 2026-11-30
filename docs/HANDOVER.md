@@ -31,6 +31,7 @@
 | 6 | 独立搜索页 /search、多网盘筛选、TV 遥控器适配 |
 | 7 | 搜索缓存 1 天、弹窗多选转存、深色绿色硬朗 UI、Admin 面板可配置 |
 | 7+ | **多用户架构**（`users` 表 + `stream_token`）、MetaProvider 抽象（TMDB / 可扩展豆瓣）、TMDB 默认 host 改 `api.tmdb.org` |
+| 8 | drpys 直链取链（`/config` → search → detail → play，只留 `parse=0`）、`POST /api/play-urls/search`、Stremio 未命中兜底直链（带 `proxyHeaders`、剧集季集过滤） |
 
 ---
 
@@ -56,6 +57,11 @@ app/                             # 后端
 │   ├── search_chains.py         # BaseSearchChain / AISearchChain（AI 链叠加 REVIEW → DEEPPARSE）
 │   └── __init__.py              # 工厂 + SHARE_URL_RE 正则
 ├── search_routes.py             # 搜索相关 HTTP 路由（/api/candidates/*，需 X-Admin-Token）
+├── play_urls/                   # drpys 直链域（与网盘转存闭环互补，不共用 SearchCandidate）
+│   ├── client.py                # /config / api 搜索 / detail / play 解析、标题排序、可达性检查、上报
+│   ├── models.py                # DirectPlayLink（source/title/vod_id/线路/分集/url/headers/check）
+│   └── service.py               # 多源编排、缓存、统计、多关键词去重合并
+├── play_url_routes.py           # 直链 API（/api/play-urls/search，需登录 session）
 │
 ├── providers/                   # 网盘 SDK 域
 │   ├── base.py                  # CloudDriveProvider 抽象基类
@@ -110,6 +116,8 @@ Stremio 客户端
        ▼
   stremio_routes.user_stream()
     ├─ 查 users 表 → 用户 / Cookie / 配额
+    │    └─ Cookie 为空不再短路：仍调 get_streams() 取 drpys 直链，
+    │       绑定引导流附在直链之后（drpys 关闭时才只给引导）
     └─ stream_service.get_streams(vtype, video_id, cookie, user_id)
          │
          ├─ parse_video_id() → (imdb_id, season, episode)
@@ -125,6 +133,54 @@ Stremio 客户端
               ├─ 直链命中：url=play 直链 + proxyHeaders.Cookie
               └─ 未命中：externalUrl → /search?vtype=&id= 引导
 ```
+
+### 3.1b drpys 直链取链（阶段 8）
+
+```
+PlayUrlService.search(keyword)
+  ├─ GET /config?pwd=...[&sub=...] → sites[]（ext → extend 回传，searchable 过滤）
+  ├─ 分批并发 GET /api/<源>?wd=<关键词>&quick=0&pg=1[&extend=...]
+  │    └─ 空结果回退源首页 list，再按标题过滤
+  ├─ 单源候选去重 + normalize_title/title_score 排序（第五季 == 第5季）
+  │    └─ 只取前 DRPYS_SOURCE_ITEM_LIMIT（默认 6）条进一步抓取；
+  │       DRPYS_LIMIT 只决定“取几个有效源后停止”，不限制这里的条目数
+  ├─ GET ac=detail&ids=<vod_id> → vod_play_from / vod_play_url
+  ├─ GET flag=<线路>&play=<play_id> → url/parse/headers
+  │    └─ 只保留 parse=0（false/no/空）且 url 非空的直链；请求头按 搜索 → 详情 → 播放 合并
+  ├─ 按 link_caps(max_links, limit) 把额度均分给有效源（源失败不影响其它源）
+  ├─ 可选 HEAD → GET 可达性检查（禁重定向；Emby 403 去 api_key 重试；SSRF 拦截）
+  │    └─ 尽力提取元数据：Content-Range/Content-Length 大小、Content-Type 映射为
+  │       M3U8/MP4 等可读格式名；完整 m3u8 的 #EXTINF / MP4 moov-mvhd 时长；
+  │       m3u8 大小按前 3 个分片抽样的均大小 × 分片数估算（标注「约」）；
+  │       drpys 详情/播放字段进 link.meta
+  │    ├─ API：同源仅查代表链接，结果回填同源其他链接（脚本原有语义）
+  │    └─ Stremio：check_all=True 逐条检查 + only_ok=True，只放行 ok=true（530 等失败链接不返回）
+  ├─ POST /api/admin/source-usage/increment（Admin Basic 认证，失败只记日志）
+  ├─ sort_links：按 匹配度(title_score) → 大小降序 → 时长降序 排序
+  └─ kv_cache（默认 300s，key 带 `v5` 版本使旧的抓取范围/元数据/排序失效）
+     + record_api_call(kind="drpys")
+```
+
+- 出口一：`POST /api/play-urls/search`（`app/play_url_routes.py`），需登录、复用 Lite 搜索配额；
+  `kw` 或 `{vtype,id}`（TMDB 双语名）→ `search_many()` 多关键词去重合并；
+  两处出口的 `links` 均经 `sort_links()` 按匹配度 → 大小 → 时长排序。
+  `limit` / `DRPYS_LIMIT` 仅表示目标有效源数量；单源搜索命中条目由
+  `source_item_limit` / `DRPYS_SOURCE_ITEM_LIMIT`（默认 6）独立限制，
+  只对排序后的前 N 条抓详情/播放地址，避免一部剧的多季被源数/链接配额挤掉。
+- 出口二：`StreamService._streams_for()` 在「网盘未命中 / 置信度不足」时经 `_with_drpys()`
+  追加直链流；**未绑定网盘 Cookie 时跳过 Provider，但仍在 3.1b 链路上取 drpys 直链**，
+  绑定引导由 `stremio_routes._binding_guide()` 附在直链之后（不挡播放）。
+  `DRPYS_IN_STREMIO=0` 或未配 `DRPYS_API_PWD` 时零外部请求、结果完全不变；
+  Stremio 取链用 `playable_only=True`：magnet/push 等非 http(s) 结果不算有效源，
+  避免前几个源只给磁力链接时提前停搜；API/CLI 保持脚本语义，仍原样输出；
+  剧集用 `name_parser` 严格过滤季集，播放头写进 `behaviorHints.proxyHeaders.request`。
+  **`DRPYS_CHECK=1` 时对返回 Stremio 的每条流逐条探测，并只放行 `check.ok is True`**
+  （曾因同源抽样 + 未过滤导致 HTTP 530 链接漏到播放器）；`_drpys_streams()` 内再保留一层
+  防御性过滤，缓存命中也不会绕过。
+  流的 `title` 显示 drpys 实际匹配片名；`description` 依次给出影片名、TMDB 期望片名
+  （用于识别搜错片）、分集、线路与合并后的元数据行（link.meta + check.meta）；
+  可达性只用于服务端过滤，不展示给用户（API 的 `check` 字段仍保留）。
+- CLI：`scripts/get_play_url.py` 只做 argparse + 输出，逻辑全部复用 `app.play_urls`。
 
 ### 3.2 搜索链（BaseSearchChain / AISearchChain）
 
@@ -227,6 +283,30 @@ meta = await get_meta_provider().fetch_meta(source_id, vtype, source_kind="imdb"
 - `language` 参数默认 `en-US`，要中文标题传 `zh-CN`
 - 图片路径是片段（`/abc.jpg`），完整 URL = `https://image.tmdb.org/t/p/w500{path}`
 
+### 4.4 drpys（直链源，`app/play_urls/client.py`）
+
+- `GET /config?pwd=<DRPYS_API_PWD>`（可选 `sub=<订阅码>`，有 Admin 凭据时加 Basic 头）→ `sites[]`；
+  只取 `searchable` 源；源的 `ext` 是对象/数组时必须 `json.dumps` 后作为 `extend` 回传。
+- 搜索：`GET <api>?wd=<关键词>&quick=0&pg=1`（带 `extend`）；结果为空时回退 `<api>` 首页
+  `list` 并按标题过滤。
+- 详情：`GET <api>?ac=detail&ids=<vod_id>` → `vod_play_from`（`$$$` 分隔线路）与
+  `vod_play_url`（线路内 `#` 分集、`$` 分 play_id）；按 `flag=<线路>&play=<play_id>` 解析。
+- 请求头按 搜索响应 → 详情 `vod` → 播放响应 顺序合并（后者覆盖前者）；`parse=1`（需二次解析）
+  一律丢弃——本域只产出可直接播放的 URL。
+- 源可用度：`POST /api/admin/source-usage/increment` body `{"sources":[...]}`（Admin Basic 头）。
+- 可达性检查：`HEAD` → `GET`（普通链接读 1 字节；m3u8 最多读 2MB，仅当读到 `#EXT-X-ENDLIST`
+  或未触及上限才累加 `#EXTINF`，避免截断导致时长严重偏低；MP4 带 Range 读前 128KB 找
+  `moov`，失败再读末尾 128KB），不跟随重定向；`403` 且请求头有
+  `X-Emby-Token` / `X-Emby-Authorization` 时去掉 `api_key` 查询参数重试；服务端探测前拦截
+  私网/回环/保留地址防 SSRF；API 同源只检查一条代表链接（`check_links_by_source`），
+  Stremio 兜底逐条检查（`check_links`）。206 响应的 `Content-Length` 是分片长度，
+  仅在 `Content-Range` 给出总量时才当作文件大小。m3u8 是分片流、没有单一文件大小：
+  播放列表的 `Content-Length` 是文本大小，**绝不冒充影片大小**；改为对前 3 个分片
+  做 HEAD 抽样（同样过 SSRF 门槛），用均大小 × 分片数估算，结果带「约」前缀。
+  master 列表（仅 `#EXT-X-STREAM-INF`）递归进入 BANDWIDTH 最高的变体（最多 2 层）
+  再取时长/大小，否则这类链接会两项全空。
+  格式显示映射后的 `M3U8`/`MP4` 等名称，未知 MIME 不展示。日志用 `safe_url()` 去 query。
+
 ---
 
 ## 5. 多用户架构
@@ -290,6 +370,16 @@ SQLite 所有表按 user_id 或 stream_token 过滤查询
 | `TRANSFER_TASK_TIMEOUT` | `600` | 轮询超时秒 → EXPIRED |
 | `TRANSFER_MAX_ATTEMPTS` | `3` | 瞬时错误重试上限 |
 | `LLM_API_BASE` / `LLM_API_KEY` / `LLM_MODEL` | 空 | 三项全非空 `llm.configured()` 才返回 True |
+| `DRPYS_ENABLED` / `DRPYS_IN_STREMIO` | `1` / `1` | drpys 总开关 / Stremio 兜底开关（网盘未命中、置信度不足或未绑定 Cookie 时均生效）|
+| `DRPYS_BASE_URL` | `http://127.0.0.1:5757` | drpys 服务地址 |
+| `DRPYS_API_PWD` | 空 | drpys API 密码；**留空则整个直链能力禁用** |
+| `DRPYS_ADMIN_USER` / `DRPYS_ADMIN_PASS` | `admin` / 空 | 源可用度上报（Basic 认证），失败不影响取链 |
+| `DRPYS_MAX_SITES` / `DRPYS_WORKERS` / `DRPYS_TIMEOUT` | `30` / `8` / `20` | 源数上限（0=全部）/ 并发 / 单次请求超时秒 |
+| `DRPYS_LIMIT` / `DRPYS_MAX_LINKS` | `5` / `20` | 有效源数上限（只限制源，不限制单源条目）/ 单关键词直链数上限 |
+| `DRPYS_SOURCE_ITEM_LIMIT` | `6` | 单源搜索命中条目数上限：只对前 N 条抓详情/播放地址（多季场景）|
+| `DRPYS_CHECK` / `DRPYS_CHECK_TIMEOUT` | `0` / `10` | 可达性检查（服务端 SSRF 拦截）/ 超时秒；开启后 Stremio 只放行通过的链接 |
+| `DRPYS_REPORT_USAGE` / `DRPYS_CACHE_TTL` | `1` / `300` | 源可用度上报 / 直链缓存秒（0 关闭） |
+| `DRPYS_STREAM_LINKS` | `3` | Stremio 未命中时最多追加几条直链 |
 
 ### 7.2 Admin 面板可配（`app/settings.py`，SQLite kv 表）
 
@@ -300,6 +390,7 @@ SQLite 所有表按 user_id 或 stream_token 过滤查询
 | `ADDON_ICON` | str | 空 | Stremio manifest logo URL |
 | `SEARCH_CACHE_TTL` | int | `86400` | 可覆盖 config |
 | `LITE_DAILY_STREAMING_LIMIT` | int | 100 | Lite 用户每日 Stremio 播放配额 |
+| `DRPYS_*`（上表全部） | bool/int/float/str | 同 config | drpys 直链相关配置均可在线改；`DRPYS_API_PWD` / `DRPYS_ADMIN_PASS` 回显打码 `••••`，提交掩码视为未修改 |
 
 **settings.py 类型规则**：支持 int / float / str / bool（Python bool 和 `"true"` / `"false"` 字符串都能识别）。未知配置项走 admin 面板白名单过滤。
 
@@ -324,6 +415,7 @@ SQLite 所有表按 user_id 或 stream_token 过滤查询
 | `POST /api/candidates/inspect` | 解析分享内容（files/seasons/video_count/is_series）|
 | `POST /api/candidates/confirm` | 创建转存任务（mode=episode/whole/picks），返回 `task_id` |
 | `POST /api/candidates/verify` | 批量存活检测（代理 PanSou /api/check/links）|
+| `POST /api/play-urls/search` | drpys 直链取链（需登录，复用 Lite 搜索配额）。body `{kw, vtype?, id?, sources?, subs?, limit?, source_item_limit?, max_links?, max_sites?, workers?, timeout?, check?, only_ok?, use_cache?}`，返回 `links[]`（含 url/headers/meta/check）、`sources`、`errors`、`enabled` |
 | `GET  /api/task/{id}` | 任务详情 |
 | `GET  /admin/config` / `POST /admin/config` | Admin 面板配置读写 |
 | `GET  /admin/users` | 用户列表 |
@@ -365,7 +457,7 @@ cd /root/workspace && .venv/bin/python -m pytest -q    # → 245 passed
 - **monkeypatch 签名必须照抄真实函数签名**（曾因 `kw` vs `keyword` 掩盖过真实 bug）。
 - StreamService / TransferWorker 用真实临时 DB 文件（`:memory:` 每连接空库不可用）。
 - TMDB 客户端测试覆盖：双语解析、external_ids 补拿 imdb_id、SQLite 缓存、CheckTMDB IP 降级。
-- 测试脚本列表：`tests/test_tmdb.py`、`test_stremio_api.py`、`test_transfer_worker.py`、`test_admin.py`、`test_candidate_api.py`、`test_matcher.py`、`test_name_parser.py`、`test_quark_provider.py`、`test_search_provider.py`、`test_user_panel.py`、`test_auth.py`、`test_llm.py`、`test_quota.py`。
+- 测试脚本列表：`tests/test_tmdb.py`、`test_stremio_api.py`、`test_transfer_worker.py`、`test_admin.py`、`test_candidate_api.py`、`test_matcher.py`、`test_name_parser.py`、`test_quark_provider.py`、`test_search_provider.py`、`test_user_panel.py`、`test_auth.py`、`test_llm.py`、`test_quota.py`、`test_play_urls.py`（drpys：中文数字归一化 / 配额均分 / parse 过滤 / 请求头合并 / Emby 403 重试 / 源过滤 / 单源条目上限与源数量解耦 / 路由鉴权 / Stremio 季集过滤）。
 
 ### 生产级探测脚本
 
@@ -386,6 +478,7 @@ cd /root/workspace && timeout 90 .venv/bin/python scripts/test_tmdb_latency.py
 6. 夸克 `/file/search` 偶发 HTTP 500（Provider 自动重试一次）。
 7. Stremio stream 端点只给 IMDb ID + 可选季集号，**title/year/封面必须自己补全**（当前走 MetaProvider/TMDB）。
 8. `api.themoviedb.org` 境内 DNS 污染，默认已切 `api.tmdb.org`（Cloudflare IPv6），但 TMDBMetaProvider 保留 CheckTMDB IP 降级链路。
+9. drpys 直链来自第三方源，可能过期/需特定请求头；`parse=1` 结果直接丢弃。API 的检查仍为同源抽样（脚本语义），Stremio 兜底已改为逐条检查且只放行通过项；但 `DRPYS_CHECK=0` 时完全不探测。服务端探测已拦截私网地址，但仍不应把内网 drpys 暴露到公网。
 
 ---
 

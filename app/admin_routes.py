@@ -12,6 +12,9 @@ from .db import prune_api_calls  # noqa: F401  (供 admin 端点调用)
 from .auth import hash_password, new_stream_token, require_admin
 
 router = APIRouter()
+# 回显打码 / 提交时视为“未修改”的密钥类配置
+_MASKED_SECRET_KEYS = ("LLM_API_KEY", "PANSOU_PASSWORD",
+                       "DRPYS_API_PWD", "DRPYS_ADMIN_PASS")
 
 
 @router.get("/api/admin/users")
@@ -125,7 +128,8 @@ async def get_config(request: Request):
         value = settings.get(key)
         if key == "LLM_API_KEY":  # API Key 回显打码，不回传明文
             value = llm.masked_key(value)
-        elif key == "PANSOU_PASSWORD" and value:  # 密码回显打码，不暴露任何字符
+        elif key in ("PANSOU_PASSWORD", "DRPYS_API_PWD", "DRPYS_ADMIN_PASS") and value:
+            # 密码回显打码，不暴露任何字符
             value = "••••"
         items.append({"key": key, "value": value,
                       "meta": settings.SETTINGS_META.get(key, "")})
@@ -145,8 +149,7 @@ async def set_config(request: Request):
         return JSONResponse({"detail": "请求体必须是 JSON 对象"}, status_code=400)
     # 打码占位值（管理页原样提交）视为"未修改"，避免用掩码覆盖真实 Key/密码
     body = {k: v for k, v in body.items()
-            if not ((k == "LLM_API_KEY" or k == "PANSOU_PASSWORD")
-                    and llm.is_masked(str(v)))}
+            if not (k in _MASKED_SECRET_KEYS and llm.is_masked(str(v)))}
     try:
         config_data = settings.set(config.DB_PATH, body)
     except ValueError as e:

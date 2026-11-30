@@ -1,0 +1,896 @@
+"""drpys 直链取链的底层客户端：移植 drpys 脚本的解析逻辑并改为异步 httpx。
+
+调用链与脚本一致：/config → /api/<源>?wd=... → ac=detail → flag/play。
+只保留 parse=0 的直链；请求头按 搜索响应 → 详情 vod → 播放响应 合并（后者覆盖前者）。
+"""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import re
+import time
+import unicodedata
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
+
+import httpx
+
+from .models import DirectPlayLink
+
+log = logging.getLogger(__name__)
+
+
+class PlayUrlError(RuntimeError):
+    """drpys 接口调用失败；保留 status/body/data 供调用方区分错误。"""
+
+    def __init__(self, message, status=None, body="", data=None):
+        super().__init__(message)
+        self.status = status
+        self.body = body
+        self.data = data
+
+
+# ---------- 通用小工具 ----------
+
+def safe_url(url: str) -> str:
+    """去掉 query，避免日志里泄漏 pwd / api_key。"""
+    parts = urlsplit(url or "")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", parts.fragment))
+
+
+def with_params(url: str, **params) -> str:
+    """在已有 query（通常已带 pwd）上合并参数。"""
+    parts = urlsplit(url)
+    pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if k not in params]
+    pairs.extend((k, str(v)) for k, v in params.items())
+    # 中文源名在路径里必须先转义；保留已有的 % 转义
+    path = quote(parts.path, safe="/%")
+    return urlunsplit((parts.scheme, parts.netloc, path, urlencode(pairs), parts.fragment))
+
+
+def normalize_headers(value) -> dict:
+    """把 header / headers 字段统一成 dict，兼容 JSON 字符串。"""
+    if not value:
+        return {}
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {"原始值": value}
+        if isinstance(parsed, dict):
+            return parsed
+        return {"原始值": value}
+    return {"原始值": str(value)}
+
+
+def extract_headers(*values) -> dict:
+    """按传入顺序合并请求头，后者覆盖前者。"""
+    merged: dict = {}
+    for value in values:
+        if isinstance(value, dict):
+            merged.update(value)
+        elif value:
+            merged.update(normalize_headers(value))
+    return merged
+
+
+def split_values(values, lower: bool = False) -> list:
+    if isinstance(values, str):
+        values = [values]
+    result: list = []
+    for raw in values or []:
+        for item in str(raw).split(","):
+            item = item.strip()
+            if lower:
+                item = item.lower()
+            if item and item not in result:
+                result.append(item)
+    return result
+
+
+def parse_sources(values) -> list:
+    """--source 语义：源名/接口中包含关键词（小写）。"""
+    return split_values(values, lower=True)
+
+
+def parse_subs(values) -> list:
+    """订阅码区分大小写，可用逗号/斜杠分隔。"""
+    if isinstance(values, str):
+        values = [values]
+    result: list = []
+    for raw in values or []:
+        for item in re.split(r"[,/]", str(raw)):
+            item = item.strip()
+            if item and item not in result:
+                result.append(item)
+    return result
+
+
+def normalize_extend(ext) -> str:
+    """把 /config 的 ext 转成 API 的 extend 查询值；对象必须序列化为 JSON。"""
+    if isinstance(ext, (dict, list)):
+        return json.dumps(ext, ensure_ascii=False)
+    return str(ext or "")
+
+
+def is_direct_link(item: dict) -> bool:
+    """必须有 url 且 parse 不为 1（需要二次解析的结果不算直链）。"""
+    if not item or not item.get("url"):
+        return False
+    parse = item.get("parse", 0)
+    if parse is None or parse is False:
+        return True
+    if isinstance(parse, str):
+        return parse.strip().lower() in ("", "0", "false", "no")
+    return parse == 0
+
+
+def is_playable_url(url) -> bool:
+    """Stremio/浏览器可直接播放的链接只接受 http(s)。
+
+    drpys 源偶尔返回 magnet:/push:// 等地址，脚本 API 仍原样输出；
+    但播放器用不了，兜底取链时要尽早排除，避免占用源配额和链接配额。
+    """
+    value = str(url or "").strip().lower()
+    return value.startswith(("http://", "https://"))
+
+
+def api_url(api: str, extend: str = "", **params) -> str:
+    """给 drpys API 加参数；模板源的 ext 必须作为 extend 回传。"""
+    if extend:
+        params.setdefault("extend", extend)
+    return with_params(api, **params)
+
+
+# ---------- 影片元数据（尽力提取，拿不到就留空） ----------
+
+# 原始 MIME 对用户不可读，映射成常见容器/协议名；未知类型不展示
+_MIME_LABELS = {
+    "application/vnd.apple.mpegurl": "M3U8",
+    "application/x-mpegurl": "M3U8",
+    "audio/mpegurl": "M3U8",
+    "audio/x-mpegurl": "M3U8",
+    "video/mp4": "MP4",
+    "video/x-flv": "FLV",
+    "video/x-matroska": "MKV",
+    "video/webm": "WebM",
+}
+
+
+def format_label(content_type) -> str:
+    """把 Content-Type 转成用户能懂的格式名；未知值返回空串。"""
+    value = str(content_type or "").split(";", 1)[0].strip().lower()
+    return _MIME_LABELS.get(value, "")
+
+
+# drpys 各源字段命名不统一，这里按语义归并为固定键
+_API_META_KEYS = {
+    "vod_remarks": "quality", "quality": "quality", "resolution": "quality",
+    "format": "quality", "vod_format": "quality",
+    "vod_duration": "duration", "duration": "duration",
+    "vod_size": "size", "size": "size", "filesize": "size",
+    "vod_year": "year", "year": "year",
+    "vod_area": "area", "area": "area",
+    "vod_type": "type", "type": "type",
+    "vod_lang": "language", "language": "language",
+}
+
+
+def format_size(num) -> str:
+    units = ("B", "KB", "MB", "GB", "TB")
+    value = float(num)
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            return f"{int(value)}B" if unit == "B" else f"{value:.1f}{unit}"
+        value /= 1024
+    return f"{value:.1f}TB"
+
+
+def format_duration(seconds) -> str:
+    try:
+        total = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        return str(seconds or "")
+    if total <= 0:
+        return ""
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+_SIZE_UNITS = {"B": 1, "KB": 1024, "MB": 1024 ** 2,
+               "GB": 1024 ** 3, "TB": 1024 ** 4}
+
+
+def parse_size(text) -> float:
+    """把「约 2.6GB」解析成字节数；无法解析返回 0（排序时排在有值之后）。"""
+    match = re.search(r"([\d.]+)\s*(B|KB|MB|GB|TB)\b",
+                      str(text or ""), re.IGNORECASE)
+    if not match:
+        return 0
+    try:
+        return float(match.group(1)) * _SIZE_UNITS[match.group(2).upper()]
+    except (ValueError, KeyError):
+        return 0
+
+
+def parse_duration(text) -> float:
+    """把「2:45:36」/「45:30」/「3600」解析成秒；无法解析返回 0。"""
+    value = str(text or "").strip()
+    if not value:
+        return 0
+    if ":" in value:
+        total = 0.0
+        try:
+            for part in value.split(":"):
+                total = total * 60 + float(part)
+        except ValueError:
+            return 0
+        return total
+    try:
+        return float(value)
+    except ValueError:
+        return 0
+
+
+def extract_api_meta(*sources) -> dict:
+    """从 drpys 详情 vod / 播放响应中提取元数据；只收短标量，避免整段简介污染展示。"""
+    result: dict = {}
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key, label in _API_META_KEYS.items():
+            if label in result:
+                continue
+            value = src.get(key)
+            if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                continue
+            text = str(value).strip()
+            if not text or len(text) > 100:
+                continue
+            if label == "duration":
+                text = text if any(c in text for c in ":时分") else format_duration(text)
+            if label == "quality" and re.search(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", text):
+                continue  # 上游常把上映日期塞进 vod_remarks，不是清晰度
+            result[label] = text
+    return result
+
+
+# ---------- 标题相关性（与脚本保持一致） ----------
+
+_TITLE_NOISE_RE = re.compile(r"[\s:：·・\-—_（）()\[\]【】{},，.。!！?？'\"…]+")
+_CN_NUMERALS = {
+    "零": "0", "〇": "0", "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
+    "五": "5", "六": "6", "七": "7", "八": "8", "九": "9", "十": "10",
+}
+
+
+def normalize_title(text: str) -> str:
+    """NFKC + 去标点空白 + 第X季/部/集中文数字转阿拉伯数字。"""
+    value = unicodedata.normalize("NFKC", str(text or "")).lower()
+    value = _TITLE_NOISE_RE.sub("", value)
+
+    def replace_numeral(match):
+        numeral = match.group(1)
+        return "第" + _CN_NUMERALS.get(numeral, numeral) + match.group(2)
+
+    return re.sub(r"第([零〇一二两三四五六七八九十]+)([季部集篇])", replace_numeral, value)
+
+
+def title_score(title: str, keyword: str) -> int:
+    """完全相等 > 前缀匹配 > 包含 > 其他。"""
+    text = normalize_title(title)
+    word = normalize_title(keyword)
+    if not word:
+        return 3
+    if text == word:
+        return 0
+    if text.startswith(word):
+        return 1
+    if word in text:
+        return 2
+    return 3
+
+
+def candidate_sort_key(title: str, keyword: str) -> tuple:
+    """评分优先，其次归一化字符串相似度，最后短标题优先。"""
+    from difflib import SequenceMatcher
+
+    text = normalize_title(title)
+    word = normalize_title(keyword)
+    similarity = SequenceMatcher(None, text, word).ratio()
+    return (title_score(title, keyword), -similarity, len(text), str(title or ""))
+
+
+def link_caps(max_links: int, candidate_count: int) -> list:
+    """按有效源数均分链接配额，避免单一源吃满全部额度。"""
+    if candidate_count <= 0 or max_links <= 0:
+        return []
+    base, extra = divmod(max_links, candidate_count)
+    return [base + (1 if index < extra else 0)
+            for index in range(candidate_count)
+            if base > 0 or index < extra]
+
+
+def parse_play_items(vod: dict) -> list:
+    """拆分 vod_play_from / vod_play_url → [(线路, 分集名, 播放ID)]。"""
+    flags = str(vod.get("vod_play_from") or "").split("$$$")
+    groups = str(vod.get("vod_play_url") or "").split("$$$")
+    items: list = []
+    for index, group in enumerate(groups):
+        flag = flags[index] if index < len(flags) else ""
+        for entry in group.split("#"):
+            if "$" not in entry:
+                continue
+            play_title, play_id = entry.split("$", 1)
+            if play_id:
+                items.append((flag, play_title, play_id))
+    return items
+
+
+# ---------- drpys HTTP 调用 ----------
+
+async def http_json(client: httpx.AsyncClient, url: str, *, timeout: float,
+                    method: str = "GET", body=None, admin_auth=None):
+    """GET/POST 一个 JSON 接口；admin_auth 为 (user, password) 时加 Basic 头。"""
+    try:
+        resp = await client.request(method, url, json=body, auth=admin_auth,
+                                    timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise PlayUrlError(f"请求失败 {safe_url(url)}：{exc}") from exc
+    if resp.status_code >= 400:
+        text = resp.text[:500]
+        raise PlayUrlError(f"HTTP {resp.status_code} {safe_url(url)}：{text}",
+                           status=resp.status_code, body=text)
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise PlayUrlError(f"响应不是 JSON {safe_url(url)}：{exc}") from exc
+
+
+async def fetch_sites(client: httpx.AsyncClient, host: str, pwd: str,
+                      admin_user: str, admin_pass: str, timeout: float,
+                      sub: str = "") -> list:
+    """从 /config 拉取源列表；sub 交给服务端按订阅规则过滤。"""
+    url = with_params(host.rstrip("/") + "/config", pwd=pwd)
+    if sub:
+        url = with_params(url, sub=sub)
+    auth = (admin_user, admin_pass) if admin_user else None
+    data = await http_json(client, url, timeout=timeout, admin_auth=auth)
+    sites = data.get("sites") or []
+    if not isinstance(sites, list):
+        raise PlayUrlError("/config 返回的 sites 不是数组")
+    return [site for site in sites
+            if isinstance(site, dict) and site.get("api")]
+
+
+async def search_one(client: httpx.AsyncClient, site: dict, keyword: str,
+                     timeout: float) -> tuple:
+    """搜索单个源；结果为空时回退该源首页列表并按标题过滤。
+
+    返回 (源名, api, extend, 列表, 错误, 响应 headers)。
+    """
+    api = site["api"]
+    extend = normalize_extend(site.get("ext"))
+    source_name = str(site.get("name") or site.get("title")
+                      or site.get("key") or api)
+    try:
+        data = await http_json(client, api_url(api, extend, wd=keyword,
+                                               quick=0, pg=1), timeout=timeout)
+        if not isinstance(data, dict):
+            data = {}
+        response_headers = extract_headers(data.get("headers"), data.get("header"))
+        items = data.get("list") or []
+        if not items:
+            home = await http_json(client, api_url(api, extend), timeout=timeout)
+            if not isinstance(home, dict):
+                home = {}
+            response_headers.update(extract_headers(home.get("headers"),
+                                                    home.get("header")))
+            items = [item for item in (home.get("list") or [])
+                     if keyword.lower() in str(item.get("vod_name") or "").lower()]
+        return (source_name, api, extend,
+                [item for item in items if isinstance(item, dict)],
+                None, response_headers)
+    except Exception as exc:
+        return source_name, api, extend, [], str(exc), {}
+
+
+async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
+                        vod_id: str, title: str, timeout: float, max_links: int,
+                        search_headers: dict | None = None,
+                        extend: str = "",
+                        playable_only: bool = False) -> list[DirectPlayLink]:
+    """取详情并把每个播放项换成真实直链。"""
+    detail = await http_json(client, api_url(api, extend, ac="detail", ids=vod_id),
+                             timeout=timeout)
+    if not isinstance(detail, dict):
+        return []
+    vod_list = detail.get("list") or [{}]
+    vod = vod_list[0] if isinstance(vod_list, list) and vod_list else {}
+    results: list[DirectPlayLink] = []
+    for flag, play_title, play_id in parse_play_items(vod):
+        if len(results) >= max_links:
+            break
+        try:
+            played = await http_json(client, api_url(api, extend, flag=flag,
+                                                     play=play_id), timeout=timeout)
+        except Exception as exc:
+            log.info("%s / %s 播放解析失败：%s", site_name, play_title, exc)
+            continue
+        if not isinstance(played, dict):
+            continue
+        url = played.get("url")
+        if not url:
+            continue
+        item = {
+            "source": site_name,
+            "title": title,
+            "vod_id": vod_id,
+            "play_from": flag,
+            "play_title": play_title,
+            "play_id": play_id,
+            "parse": played.get("parse", 0),
+            "url": url,
+            "headers": extract_headers(search_headers, vod.get("headers"),
+                                       vod.get("header"), played.get("headers"),
+                                       played.get("header")),
+            "meta": extract_api_meta(vod, played),
+            "check": None,
+        }
+        if is_direct_link(item) and (not playable_only
+                                     or is_playable_url(url)):
+            results.append(DirectPlayLink(**item))
+    return results
+
+
+def build_source_candidates(items: list, keyword: str, source_name: str,
+                            api: str, extend: str,
+                            response_headers: dict) -> list:
+    """单源搜索结果去重 + 按标题相关性排序。"""
+    candidates: dict = {}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        vod_id = str(item.get("vod_id") or "")
+        title = str(item.get("vod_name") or "")
+        if not vod_id or not title:
+            continue
+        key = (title, vod_id)
+        if key not in candidates:
+            candidates[key] = {
+                "source": source_name,
+                "api": api,
+                "extend": extend,
+                "title": title,
+                "vod_id": vod_id,
+                "headers": extract_headers(response_headers, item.get("headers"),
+                                           item.get("header")),
+            }
+    return sorted(candidates.values(),
+                  key=lambda value: candidate_sort_key(value["title"], keyword))
+
+
+async def collect_source_links(client: httpx.AsyncClient, candidates: list,
+                               timeout: float, cap: int,
+                               item_limit: int | None = None,
+                               playable_only: bool = False) -> list[DirectPlayLink]:
+    """解析单个源前 item_limit 个候选，最终最多保留 cap 条直链。
+
+    item_limit 限制“进一步抓取多少个搜索结果条目”（如一部剧的多季），
+    与 DRPYS_LIMIT（有效源数量）无关。cap 只约束最终输出条数，不再提前
+    中断候选遍历，避免链接配额把后面几季一起跳过。
+    """
+    links: list[DirectPlayLink] = []
+    selected = candidates[:item_limit] if item_limit and item_limit > 0 else candidates
+    for candidate in selected:
+        try:
+            links.extend(await resolve_links(
+                client, candidate["source"], candidate["api"], candidate["vod_id"],
+                candidate["title"], timeout, cap,
+                candidate["headers"], candidate.get("extend", ""),
+                playable_only=playable_only))
+        except Exception as exc:
+            log.info("%s / %s 取详情失败：%s", candidate["source"],
+                     candidate["title"], exc)
+    return [item for item in links if is_direct_link(item.to_dict())][:cap]
+
+
+# ---------- 可达性检查 ----------
+
+# m3u8 元数据读取上限：超过就认为列表不完整，不再累加时长（避免严重低估）
+_M3U8_META_LIMIT = 2 * 1024 * 1024
+
+
+def _has_emby_token(headers: dict) -> bool:
+    lowered = {str(key).lower() for key in (headers or {})}
+    return bool(lowered & {"x-emby-token", "x-emby-authorization"})
+
+
+def _strip_query_param(url: str, name: str) -> str:
+    parts = urlsplit(url)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    kept = [(key, value) for key, value in pairs if key.lower() != name.lower()]
+    if len(kept) == len(pairs):
+        return url
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(kept), parts.fragment))
+
+
+async def _is_public_http_url(url: str) -> bool:
+    """服务端探测前的安全门槛：只放行公网 http(s) 地址，防 SSRF。"""
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return False
+    host = parts.hostname
+    if host.lower() in ("localhost", "localhost.localdomain"):
+        return False
+    try:
+        literal = ipaddress.ip_address(host)
+        addresses = [literal]
+    except ValueError:
+        try:
+            infos = await asyncio.wait_for(
+                asyncio.get_running_loop().getaddrinfo(host, None), timeout=2.0)
+        except Exception:
+            return False
+        if not infos:
+            return False
+        addresses = []
+        for info in infos:
+            try:
+                addresses.append(ipaddress.ip_address(info[4][0]))
+            except ValueError:
+                return False
+    return all(not (addr.is_private or addr.is_loopback or addr.is_link_local
+                    or addr.is_multicast or addr.is_reserved or addr.is_unspecified)
+               for addr in addresses)
+
+
+def _meta_from_headers(headers, status: int | None = None,
+                       include_size: bool = True) -> dict:
+    """从 HTTP 响应头取文件大小 / 容器类型（Range 响应优先用 Content-Range 总量）。
+
+    探测请求带 Range，206 的 Content-Length 只是本次分片长度，不能当文件大小。
+    m3u8 的 Content-Length 是播放列表文本大小，不是影片大小，调用方须传 include_size=False。
+    """
+    meta: dict = {}
+    if include_size:
+        size = None
+        content_range = str(headers.get("content-range") or "")
+        if "/" in content_range:
+            total = content_range.rsplit("/", 1)[-1].strip()
+            if total.isdigit() and int(total) > 0:
+                size = int(total)
+        if size is None and status != 206:
+            length = str(headers.get("content-length") or "")
+            if length.isdigit() and int(length) > 0:
+                size = int(length)
+        if size:
+            meta["size"] = format_size(size)
+    label = format_label(headers.get("content-type"))
+    if label:
+        meta["format"] = label
+    return meta
+
+
+async def _read_limited(response, limit: int) -> bytes:
+    data = bytearray()
+    async for chunk in response.aiter_bytes():
+        data.extend(chunk)
+        if len(data) >= limit:
+            break
+    return bytes(data[:limit])
+
+
+def _parse_m3u8_duration(text: str) -> float | None:
+    values = []
+    for match in re.finditer(r"#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)\s*,", text):
+        try:
+            values.append(float(match.group(1)))
+        except ValueError:
+            continue
+    return sum(values) if values else None
+
+
+def _pick_variant_url(text: str, base_url: str) -> str:
+    """master 播放列表选码率最高的变体（分辨率通常也最高）。"""
+    best_url, best_bw = "", -1
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip().startswith("#EXT-X-STREAM-INF:"):
+            continue
+        match = re.search(r"\bBANDWIDTH=(\d+)", line)
+        bandwidth = int(match.group(1)) if match else 0
+        for following in lines[index + 1:]:
+            candidate = following.strip()
+            if not candidate:
+                continue
+            if candidate.startswith("#"):
+                break
+            url = urljoin(base_url, candidate)
+            if url.lower().startswith(("http://", "https://")) and bandwidth > best_bw:
+                best_url, best_bw = url, bandwidth
+            break
+    return best_url
+
+
+async def _read_m3u8_meta(client: httpx.AsyncClient, url: str, headers: dict,
+                          timeout: float, text: str, complete: bool,
+                          depth: int = 0) -> dict:
+    """从播放列表提取时长/估算大小；master 列表递归进入最高码率变体。"""
+    meta: dict = {}
+    if "#EXT-X-STREAM-INF" in text and "#EXTINF" not in text:
+        if depth >= 2:
+            return meta
+        variant = _pick_variant_url(text, url)
+        if not variant or not await _is_public_http_url(variant):
+            return meta
+        raw = None
+        try:
+            get_headers = {k: v for k, v in (headers or {}).items()
+                           if str(k).lower() != "range"}
+            async with client.stream("GET", variant, headers=get_headers,
+                                     timeout=timeout) as resp:
+                if resp.status_code < 400:
+                    raw = await _read_limited(resp, _M3U8_META_LIMIT)
+        except Exception:
+            return meta
+        if raw is None:
+            return meta
+        sub = raw.decode("utf-8", "replace")
+        return await _read_m3u8_meta(
+            client, variant, headers, timeout, sub,
+            "#EXT-X-ENDLIST" in sub or len(raw) < _M3U8_META_LIMIT, depth + 1)
+    if not complete:
+        return meta
+    duration = _parse_m3u8_duration(text)
+    if duration:
+        meta["duration"] = format_duration(duration)
+    segments = _parse_m3u8_segments(text, url)
+    if segments:
+        size = await _estimate_playlist_size(client, segments, headers, timeout)
+        if size:
+            meta["size"] = size
+    return meta
+
+
+def _parse_m3u8_segments(text: str, base_url: str) -> list:
+    """从媒体播放列表取分片绝对 URL；带 BYTERANGE 的无法用整片大小估算。"""
+    if "#EXT-X-BYTERANGE" in text:
+        return []
+    urls = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        url = urljoin(base_url, line)
+        if url.lower().startswith(("http://", "https://")):
+            urls.append(url)
+    return urls
+
+
+async def _estimate_playlist_size(client: httpx.AsyncClient, segments: list,
+                                  request_headers: dict, timeout: float) -> str | None:
+    """HLS 是分片流，没有单一文件大小：抽样 HEAD 前几个分片按均大小估算总量。"""
+    headers = {k: v for k, v in (request_headers or {}).items()
+               if str(k).lower() != "range"}
+    sizes = []
+    for url in segments[:3]:
+        if not await _is_public_http_url(url):
+            return None
+        try:
+            resp = await client.head(url, headers=headers, timeout=timeout)
+            if resp.status_code < 400:
+                length = str(resp.headers.get("content-length") or "")
+                if length.isdigit() and int(length) > 0:
+                    sizes.append(int(length))
+        except Exception:
+            continue
+    if not sizes:
+        return None
+    return "约 " + format_size(sum(sizes) / len(sizes) * len(segments))
+
+
+def _parse_mp4_duration(data: bytes) -> float | None:
+    """在已读取的 MP4 片段中找 moov → mvhd，算出时长（秒）。"""
+    def boxes(raw: bytes, start: int = 0, end: int | None = None):
+        end = len(raw) if end is None else end
+        pos = start
+        while pos + 8 <= end:
+            size = int.from_bytes(raw[pos:pos + 4], "big")
+            typ = raw[pos + 4:pos + 8]
+            header = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = int.from_bytes(raw[pos + 8:pos + 16], "big")
+                header = 16
+            elif size == 0:
+                size = end - pos
+            if size < header or pos + size > end:
+                break
+            yield typ, pos + header, pos + size
+            pos += size
+
+    for typ, start, end in boxes(data):
+        if typ != b"moov":
+            continue
+        for child, cstart, cend in boxes(data, start, end):
+            if child != b"mvhd" or cstart + 4 > cend:
+                continue
+            version = data[cstart]
+            if version == 1:
+                if cstart + 32 > cend:
+                    continue
+                timescale = int.from_bytes(data[cstart + 20:cstart + 24], "big")
+                duration = int.from_bytes(data[cstart + 24:cstart + 32], "big")
+            else:
+                if cstart + 20 > cend:
+                    continue
+                timescale = int.from_bytes(data[cstart + 12:cstart + 16], "big")
+                duration = int.from_bytes(data[cstart + 16:cstart + 20], "big")
+            if timescale > 0 and duration > 0:
+                return duration / timescale
+    return None
+
+
+async def _probe_mp4_tail(client: httpx.AsyncClient, url: str, headers: dict,
+                          timeout: float) -> float | None:
+    """moov 可能位于文件尾部（非 faststart），再取末尾 128KB 试一次。"""
+    tail_headers = dict(headers or {})
+    tail_headers["Range"] = "bytes=-131072"
+    try:
+        async with client.stream("GET", url, headers=tail_headers,
+                                 timeout=timeout) as resp:
+            if resp.status_code >= 400:
+                return None
+            return _parse_mp4_duration(await _read_limited(resp, 128 * 1024))
+    except Exception:
+        return None
+
+
+async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
+                     timeout: float, started: float) -> dict:
+    """HEAD → GET 探测，并尽力收集时长/大小/格式；不跟随重定向，4xx 保留真实状态。"""
+    last_error, last_status = "未知错误", None
+    meta: dict = {}
+    head_ok_status = None
+    path = url.lower().split("?", 1)[0]
+    lowered = {str(k).lower(): str(v).lower() for k, v in (request_headers or {}).items()}
+    content_type = lowered.get("content-type", "")
+    is_playlist = path.endswith(".m3u8") or "mpegurl" in content_type
+    is_mp4 = path.endswith((".mp4", ".m4v", ".mov")) or "mp4" in content_type
+    for method in ("HEAD", "GET"):
+        try:
+            if method == "HEAD":
+                resp = await client.head(url, headers=request_headers, timeout=timeout)
+                status = resp.status_code
+                if status < 400:
+                    meta.update(_meta_from_headers(
+                        resp.headers, status, include_size=not is_playlist))
+                    head_ok_status = status
+                    if not (is_playlist or is_mp4):
+                        return {"ok": True, "status": status, "error": None,
+                                "meta": meta,
+                                "ms": int((time.monotonic() - started) * 1000)}
+                    # m3u8 / MP4 需读取内容才能拿时长，继续 GET
+            else:
+                # GET 读元数据时：m3u8 取完整小文件（避免 Range 导致 416/半截时长），
+                # MP4 只取头部 128KB（moov 在尾部时再单独读尾段）。
+                get_headers = {k: v for k, v in (request_headers or {}).items()
+                               if str(k).lower() != "range"}
+                if is_mp4:
+                    get_headers["Range"] = "bytes=0-131071"
+                async with client.stream("GET", url, headers=get_headers,
+                                         timeout=timeout) as resp:
+                    status = resp.status_code
+                    if status < 400:
+                        meta.update(_meta_from_headers(
+                        resp.headers, status, include_size=not is_playlist))
+                        if is_playlist:
+                            # 播放列表常有几百 KB，截断累加会严重低估时长：
+                            # 只有读到完整列表（有 ENDLIST 或未触及上限）才计算。
+                            playlist_limit = _M3U8_META_LIMIT
+                            raw = await _read_limited(resp, playlist_limit)
+                            text = raw.decode("utf-8", "replace")
+                            meta.update(await _read_m3u8_meta(
+                                client, url, request_headers, timeout, text,
+                                "#EXT-X-ENDLIST" in text or len(raw) < playlist_limit))
+                        elif is_mp4:
+                            duration = _parse_mp4_duration(
+                                await _read_limited(resp, 128 * 1024))
+                            if duration is None:
+                                duration = await _probe_mp4_tail(
+                                    client, url, request_headers, timeout)
+                            if duration:
+                                meta["duration"] = format_duration(duration)
+                        else:
+                            async for _ in resp.aiter_bytes(1):
+                                break
+                        return {"ok": True, "status": status, "error": None,
+                                "meta": meta,
+                                "ms": int((time.monotonic() - started) * 1000)}
+            last_error, last_status = f"HTTP {status}", status
+            if method == "HEAD":
+                continue  # HEAD 失败不代表不可达，降级 GET 再试
+        except httpx.HTTPError as exc:
+            last_error = str(exc)
+            if method == "HEAD":
+                continue
+        except Exception as exc:
+            last_error = str(exc)
+            if method == "HEAD":
+                continue
+        break
+    if head_ok_status is not None:
+        # HEAD 已通过，只是补读元数据失败：链接仍可播放
+        return {"ok": True, "status": head_ok_status, "error": None,
+                "meta": meta, "ms": int((time.monotonic() - started) * 1000)}
+    return {"ok": False, "status": last_status, "error": last_error,
+            "meta": meta, "ms": int((time.monotonic() - started) * 1000)}
+
+
+async def check_link(client: httpx.AsyncClient, url: str, headers: dict,
+                     timeout: float) -> dict:
+    """轻量可达性检查；Emby 403 且带鉴权头时去掉 api_key 重试。"""
+    if not isinstance(url, str) or not await _is_public_http_url(url):
+        return {"ok": None, "status": None, "error": "非公网 HTTP(S) 链接，跳过",
+                "meta": {}, "ms": None}
+    started = time.monotonic()
+    request_headers = {"User-Agent": "GoddamnCool-play-finder/1.0",
+                       "Range": "bytes=0-1023"}
+    request_headers.update(headers or {})
+    result = await _probe_url(client, url, request_headers, timeout, started)
+    if result.get("status") == 403 and _has_emby_token(headers):
+        retry_url = _strip_query_param(url, "api_key")
+        if retry_url != url:
+            log.info("api_key 疑似被拦截，改用 Emby 请求头鉴权重试：%s",
+                     safe_url(retry_url))
+            retried = await _probe_url(client, retry_url, request_headers,
+                                       timeout, started)
+            if retried.get("ok"):
+                return retried
+    return result
+
+
+async def check_links_by_source(client: httpx.AsyncClient, links: list,
+                                timeout: float) -> int:
+    """每个源只检查一条代表链接，结果回填给同源所有链接（脚本原有语义）。"""
+    result_by_source: dict = {}
+    for link in links:
+        source = link.source or ""
+        if source not in result_by_source:
+            result_by_source[source] = await check_link(
+                client, link.url, link.headers or {}, timeout)
+        link.check = dict(result_by_source[source])
+    return len(result_by_source)
+
+
+async def check_links(client: httpx.AsyncClient, links: list,
+                      timeout: float) -> int:
+    """逐条检查每条链接，结果互不共享。
+
+    Stremio 兜底只返回少量流（默认 3 条），逐条检查可避免「同源代表链接通过、
+    实际返回的另一条却是 530」这种漏网；API 仍走抽样检查以保持脚本语义。
+    """
+    for link in links:
+        link.check = await check_link(client, link.url, link.headers or {}, timeout)
+    return len(links)
+
+
+async def report_source_usage(client: httpx.AsyncClient, host: str, sources,
+                              timeout: float, admin_auth=None) -> dict:
+    """上报本轮产出直链的源，供 drpys /config 按可用度排序。"""
+    unique: list = []
+    for value in sources or []:
+        name = str(value or "").strip()
+        if name and name not in unique:
+            unique.append(name)
+    url = host.rstrip("/") + "/api/admin/source-usage/increment"
+    return await http_json(client, url, timeout=timeout, method="POST",
+                           body={"sources": unique}, admin_auth=admin_auth)

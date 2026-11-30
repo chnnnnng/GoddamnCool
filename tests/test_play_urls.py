@@ -1,0 +1,713 @@
+"""drpys 直链取链：纯函数、服务编排、API 与 Stremio 兜底（全部离线 Mock）。"""
+import asyncio
+from urllib.parse import unquote
+
+import httpx
+import pytest
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+
+import app.config as config
+import app.play_url_routes as pr
+import app.stremio_routes as sr
+import app.stream_service as ss
+from app import db, settings
+from app.meta.base import VideoMeta
+from app.main import app
+from app.play_urls import DirectPlayLink
+from app.play_urls import client as dc
+from app.play_urls.service import PlayUrlService, sort_links
+
+client = TestClient(app)
+client.__enter__()
+
+
+# ---------- 移植保真：纯函数 ----------
+
+def test_title_normalization_and_caps():
+    assert dc.normalize_title("风骚律师: 第5季") == dc.normalize_title("风骚律师第五季")
+    assert dc.title_score("庆余年第五季", "庆余年 第5季") == 0
+    assert dc.link_caps(5, 2) == [3, 2]
+    assert dc.link_caps(1, 3) == [1]
+
+
+def test_extract_api_meta_ignores_release_date_as_quality():
+    meta = dc.extract_api_meta(
+        {"vod_remarks": "1968-04-02(华盛顿首映),1968-05-12(英国)",
+         "year": "1968", "area": "美国 / 英国"},
+        {"url": "https://media.test/v.m3u8", "quality": "枪版"},
+    )
+    assert meta == {"year": "1968", "area": "美国 / 英国", "quality": "枪版"}
+
+
+def test_parse_play_items_and_direct_filter():
+    vod = {"vod_play_from": "线路1$$$线路2",
+           "vod_play_url": "第1集$p1#第2集$p2$$$完整版$p3"}
+    assert dc.parse_play_items(vod) == [
+        ("线路1", "第1集", "p1"), ("线路1", "第2集", "p2"),
+        ("线路2", "完整版", "p3")]
+    assert dc.is_direct_link({"url": "https://a", "parse": 0})
+    assert dc.is_direct_link({"url": "https://a", "parse": "false"})
+    assert not dc.is_direct_link({"url": "https://a", "parse": 1})
+    assert not dc.is_direct_link({"url": "", "parse": 0})
+    assert dc._strip_query_param("https://a/v?api_key=x&n=1", "API_KEY") == \
+        "https://a/v?n=1"
+
+
+# ---------- 服务编排（MockTransport） ----------
+
+@pytest.fixture()
+def service_env(tmp_path, monkeypatch):
+    path = str(tmp_path / "play.db")
+    db.init(path, Fernet.generate_key().decode())
+    monkeypatch.setattr(config, "DB_PATH", path)
+    monkeypatch.setattr(settings, "_cache", {
+        "DRPYS_ENABLED": True, "DRPYS_API_PWD": "secret",
+        "DRPYS_BASE_URL": "http://drpys.test", "DRPYS_ADMIN_USER": "",
+        "DRPYS_ADMIN_PASS": "", "DRPYS_CACHE_TTL": 0,
+        "DRPYS_CHECK": False, "DRPYS_REPORT_USAGE": False,
+        "DRPYS_TIMEOUT": 5.0, "DRPYS_LIMIT": 2, "DRPYS_MAX_LINKS": 4,
+        "DRPYS_WORKERS": 2, "DRPYS_MAX_SITES": 0,
+        "DRPYS_CHECK_TIMEOUT": 2.0, "DRPYS_STREAM_LINKS": 2,
+        "DRPYS_SOURCE_ITEM_LIMIT": 6,
+    })
+    return path
+
+
+def _drpys_handler(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    params = dict(request.url.params)
+    if path == "/config":
+        return httpx.Response(200, json={"sites": [
+            {"name": "源A", "api": "http://drpys.test/api/a", "searchable": True},
+            {"name": "源B", "api": "http://drpys.test/api/b", "searchable": True},
+        ]})
+    if path.startswith("/api/"):
+        if params.get("ac") == "detail":
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "庆余年 第5季",
+                "vod_play_from": "线路1",
+                "vod_play_url": "第1集$p1#第2集$p2",
+                "headers": {"X-Detail": "1"},
+            }]})
+        if "play" in params:
+            if params["play"] == "p2":
+                return httpx.Response(200, json={"url": "https://media.test/2.mp4",
+                                                 "parse": 1})
+            return httpx.Response(200, json={
+                "url": "https://media.test/1.mp4", "parse": 0,
+                "headers": {"X-Play": "1"}})
+        return httpx.Response(200, json={
+            "list": [{"vod_id": "v1", "vod_name": "庆余年 第5季"}],
+            "headers": {"X-Search": "1"}})
+    return httpx.Response(404, json={"detail": "not found"})
+
+
+@pytest.mark.asyncio
+async def test_service_search_filters_parse_and_merges_headers(service_env):
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(_drpys_handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("庆余年 第5季", limit=2, max_links=4)
+    assert result["sources"] == ["源A", "源B"]
+    assert len(result["links"]) == 2  # 每源只保留 parse=0 的 p1
+    assert {link["source"] for link in result["links"]} == {"源A", "源B"}
+    link = result["links"][0]
+    assert link["url"] == "https://media.test/1.mp4"
+    assert link["play_title"] == "第1集"
+    assert link["headers"] == {"X-Search": "1", "X-Detail": "1", "X-Play": "1"}
+    assert result["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_service_search_source_filter_and_not_configured(service_env):
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(_drpys_handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    one = await svc.search("庆余年", sources=["源B"], limit=1, max_links=1)
+    assert one["sources"] == ["源B"]
+    assert len(one["links"]) == 1
+
+    settings._cache["DRPYS_API_PWD"] = ""
+    off = await svc.search("庆余年", limit=1, max_links=1)
+    assert off["links"] == []
+    assert "未配置" in off["errors"][0]
+
+
+@pytest.mark.asyncio
+async def test_playable_only_skips_non_http_sources(service_env):
+    """Stremio 兜底不能让 magnet/push 源占掉 DRPYS_LIMIT 的有效源名额。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        params = dict(request.url.params)
+        if path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "磁力源", "api": "http://drpys.test/api/a", "searchable": True},
+                {"name": "直链源", "api": "http://drpys.test/api/b", "searchable": True},
+            ]})
+        if params.get("ac") == "detail":
+            url = ("magnet:?xt=urn:btih:abc" if path.endswith("/a")
+                   else "https://media.test/b.mp4")
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "庆余年", "vod_play_from": "线路1",
+                "vod_play_url": "正片$p1", "url": url,
+            }]})
+        if "play" in params:
+            url = ("magnet:?xt=urn:btih:abc" if path.endswith("/a")
+                   else "https://media.test/b.mp4")
+            return httpx.Response(200, json={"url": url, "parse": 0})
+        return httpx.Response(200, json={
+            "list": [{"vod_id": "v1", "vod_name": "庆余年"}]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    script = await svc.search("庆余年", limit=1, max_links=4)
+    assert script["sources"] == ["磁力源"]
+    assert script["links"][0]["url"].startswith("magnet:")
+
+    stremio = await svc.search("庆余年", limit=1, max_links=4,
+                               playable_only=True)
+    assert stremio["sources"] == ["直链源"]
+    assert [link["url"] for link in stremio["links"]] == [
+        "https://media.test/b.mp4"]
+
+
+@pytest.mark.asyncio
+async def test_source_item_limit_is_independent_of_source_limit(service_env):
+    """一个源命中多季时，只抓前 source_item_limit 条；DRPYS_LIMIT 不再压缩它。"""
+    detail_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "源A", "api": "http://drpys.test/api/a", "searchable": True}]})
+        if "play" in params:
+            return httpx.Response(200, json={
+                "url": f"https://media.test/{params['play']}.mp4", "parse": 0})
+        if params.get("ac") == "detail":
+            vod_id = params["ids"]
+            detail_ids.append(vod_id)
+            return httpx.Response(200, json={"list": [{
+                "vod_name": f"庆余年 {vod_id}", "vod_play_from": "线路1",
+                "vod_play_url": f"完整版${vod_id}"}]})
+        return httpx.Response(200, json={"list": [
+            {"vod_id": f"v{i}", "vod_name": f"庆余年 第{i}季"} for i in range(1, 9)]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("庆余年", limit=1, source_item_limit=6,
+                              max_links=4, use_cache=False)
+    assert detail_ids[:6] == [f"v{i}" for i in range(1, 7)]
+    assert len(detail_ids) == 6          # 前 6 季都抓了，不受 limit=1 / max_links=4 影响
+    assert len(result["links"]) == 4     # 输出仍受 max_links 约束
+    assert result["sources"] == ["源A"]
+
+    detail_ids.clear()
+    await svc.search("庆余年", limit=2, source_item_limit=6,
+                     max_links=4, use_cache=False)
+    assert len(detail_ids) == 6          # 放宽 DRPYS_LIMIT 不改变单源抓取条目数
+
+
+@pytest.mark.asyncio
+async def test_check_links_probes_each_link(monkeypatch):
+    """同源两条链接状态不同：逐条检查不得把 530 共享成 206。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    checked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        checked.append(request.url.path)
+        return httpx.Response(206 if "ok" in request.url.path else 530)
+
+    links = [DirectPlayLink(source="源A", url="https://media.test/ok.mp4"),
+             DirectPlayLink(source="源A", url="https://media.test/bad.mp4")]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        count = await dc.check_links(check_client, links, 2.0)
+    assert count == 2
+    assert len(checked) >= 2  # HEAD + 可能的 GET
+    assert links[0].check["ok"] is True
+    assert links[0].check["status"] == 206
+    assert links[1].check["ok"] is False
+    assert links[1].check["status"] == 530
+
+
+@pytest.mark.asyncio
+async def test_check_link_extracts_size_type_and_duration(monkeypatch):
+    """探测时尽力读 Content-Range/Content-Type、m3u8 EXTINF 与 MP4 moov 时长。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    mvhd = bytearray(20)
+    mvhd[12:16] = (1000).to_bytes(4, "big")
+    mvhd[16:20] = (7320000).to_bytes(4, "big")  # 7320 秒 = 2:02:00
+    mvhd_box = (len(mvhd) + 8).to_bytes(4, "big") + b"mvhd" + bytes(mvhd)
+    mp4 = (len(mvhd_box) + 8).to_bytes(4, "big") + b"moov" + mvhd_box
+    headers = {"Content-Range": "bytes 0-1023/5368709120",
+               "Content-Type": "video/mp4"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers=headers)
+        return httpx.Response(206, headers=headers, content=mp4)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client, "https://media.test/v.mp4", {}, 2.0)
+    assert result["ok"] is True
+    assert result["meta"] == {"size": "5.0GB", "format": "MP4",
+                              "duration": "2:02:00"}
+
+
+@pytest.mark.asyncio
+async def test_check_link_m3u8_duration_and_partial_length(monkeypatch):
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    playlist_headers = {"Content-Type": "application/vnd.apple.mpegurl",
+                        "Content-Length": "161700"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/a.ts", "/b.ts"):
+            return httpx.Response(200, headers={"Content-Length": "524288"})
+        if request.method == "HEAD":
+            return httpx.Response(200, headers=playlist_headers)
+        return httpx.Response(206, headers=playlist_headers,
+                              content=b"#EXTM3U\n#EXTINF:600,\na.ts\n"
+                                      b"#EXTINF:600,\nb.ts\n"
+                                      b"#EXT-X-ENDLIST\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client, "https://media.test/v.m3u8", {}, 2.0)
+    assert result["ok"] is True
+    # 播放列表 161.7KB 不冒充影片大小；抽样两个分片各 512KB → 估算总量约 1.0MB
+    assert result["meta"] == {"format": "M3U8", "duration": "20:00",
+                              "size": "约 1.0MB"}
+
+
+@pytest.mark.asyncio
+async def test_check_link_drops_truncated_m3u8_duration(monkeypatch):
+    """播放列表超过读取上限时不可累加时长，否则会给出严重偏低的错误值。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    monkeypatch.setattr(dc, "_M3U8_META_LIMIT", 512)  # 缩小样本，保持测试快速
+    long_playlist = (b"#EXTM3U\n"
+                     + b"#EXTINF:600,\nsegment.ts\n" * 100)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={
+                "Content-Type": "application/vnd.apple.mpegurl"})
+        return httpx.Response(200, content=long_playlist)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client, "https://media.test/v.m3u8", {}, 2.0)
+    assert result["ok"] is True
+    assert "duration" not in result["meta"]
+
+
+@pytest.mark.asyncio
+async def test_check_link_master_playlist_uses_best_variant(monkeypatch):
+    """master 列表没有 EXTINF，需递归进最高码率变体才能拿到时长/大小。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    master = (b"#EXTM3U\n"
+              b"#EXT-X-STREAM-INF:BANDWIDTH=1000000\nhigh/index.m3u8\n")
+    media = b"#EXTM3U\n#EXTINF:600,\nseg.ts\n#EXT-X-ENDLIST\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/index.m3u8":
+            return httpx.Response(200, content=master)
+        if path == "/high/index.m3u8":
+            return httpx.Response(200, content=media)
+        if path == "/high/seg.ts":
+            return httpx.Response(200, headers={"Content-Length": "524288"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/index.m3u8", {}, 2.0)
+    assert result["ok"] is True
+    assert result["meta"] == {"duration": "10:00", "size": "约 512.0KB"}
+
+
+def test_sort_links_by_match_then_size_then_duration():
+    links = [
+        {"title": "乱世佳人", "meta": {"size": "9.0GB", "duration": "3:00:00"}},
+        {"title": "奥德赛", "meta": {"size": "500.0MB", "duration": "2:00:00"}},
+        {"title": "奥德赛", "meta": {"size": "2.0GB", "duration": "1:00:00"}},
+        {"title": "奥德赛",
+         "check": {"meta": {"size": "3.0GB", "duration": "3:00:00"}}},
+    ]
+    ordered = sort_links(links, ["奥德赛"])
+    assert [link["title"] for link in ordered[-1:]] == ["乱世佳人"]  # 匹配度最差垫底
+    assert [dc.parse_size((link.get("meta") or {}).get("size")
+                          or (link.get("check") or {}).get("meta", {}).get("size"))
+            for link in ordered[:3]] == [3 * 1024 ** 3, 2 * 1024 ** 3,
+                                          500 * 1024 ** 2]
+
+
+@pytest.mark.asyncio
+async def test_check_link_strips_emby_api_key_on_403(monkeypatch):
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(403 if "api_key" in request.url.params else 206)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/v.m3u8?api_key=abc",
+                                     {"X-Emby-Token": "token"}, 2.0)
+    assert result["ok"] is True
+    assert result["status"] == 206
+    assert any("api_key" not in url for url in urls)
+
+
+# ---------- API ----------
+
+SECRET = Fernet.generate_key().decode()
+
+
+@pytest.fixture()
+def api_db(tmp_path, monkeypatch):
+    path = str(tmp_path / "api.db")
+    db.init(path, SECRET)
+    monkeypatch.setattr(config, "DB_PATH", path)
+    from app.auth import hash_password, new_session_token, new_stream_token
+    if not db.get_user_by_email(path, "admin@test.io"):
+        db.create_user(path, "admin@test.io", hash_password("password123"),
+                       "admin", "pro", new_stream_token())
+    token = new_session_token()
+    db.create_session(path, token,
+                      db.get_user_by_email(path, "admin@test.io")["id"], 30 * 86400)
+    return {"X-Session-Token": token}
+
+
+def test_play_url_api_requires_login():
+    assert client.post("/api/play-urls/search", json={"kw": "庆余年"}).status_code == 401
+
+
+def test_play_url_api_not_configured(api_db, monkeypatch):
+    class DisabledService:
+        def configured(self):
+            return False
+
+    monkeypatch.setattr(pr, "service", DisabledService())
+    r = client.post("/api/play-urls/search", json={"kw": "庆余年"}, headers=api_db)
+    assert r.status_code == 503
+    assert "未配置" in r.json()["detail"]
+
+
+def test_play_url_api_ok(api_db, monkeypatch):
+    class FakeService:
+        def __init__(self):
+            self.calls = []
+
+        async def search_many(self, keywords, **kwargs):
+            self.calls.append({"keywords": keywords, "kwargs": kwargs})
+            return {"keyword": keywords[0], "sources": ["源A"],
+                    "links": [{"url": "https://media.test/1.mp4", "source": "源A",
+                               "headers": {}, "check": None}],
+                    "errors": [], "checked_sources": 0}
+
+        def configured(self):
+            return True
+
+    fake = FakeService()
+    monkeypatch.setattr(pr, "service", fake)
+    r = client.post("/api/play-urls/search", json={
+        "kw": "庆余年", "limit": 2, "source_item_limit": 6}, headers=api_db)
+    assert r.status_code == 200
+    data = r.json()
+    assert data["links"][0]["url"] == "https://media.test/1.mp4"
+    assert data["enabled"] is True
+    assert fake.calls[0]["keywords"] == ["庆余年"]
+    assert fake.calls[0]["kwargs"]["limit"] == 2
+    assert fake.calls[0]["kwargs"]["source_item_limit"] == 6
+    bad = client.post("/api/play-urls/search", json={"kw": "庆余年", "limit": 0},
+                      headers=api_db)
+    assert bad.status_code == 400
+
+
+# ---------- Stremio 兜底 ----------
+
+class _FakePlayUrlService:
+    last_kwargs = None
+
+    def __init__(self, links):
+        self.links = links
+
+    async def search_many(self, keywords, **kwargs):
+        type(self).last_kwargs = kwargs
+        return {"keyword": keywords[0], "links": self.links,
+                "sources": ["源A"], "errors": [], "checked_sources": 0}
+
+
+@pytest.mark.asyncio
+async def test_stremio_fallback_filters_episode(service_env, monkeypatch):
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 2}))
+    links = [
+        {"source": "源A", "title": "庆余年 第1集", "play_title": "第1集",
+         "play_from": "线路1", "url": "https://media.test/1.mp4",
+         "headers": {"Referer": "https://drpys.test"}, "check": None},
+        {"source": "源A", "title": "庆余年 第2集", "play_title": "第2集",
+         "url": "https://media.test/2.mp4", "headers": {}, "check": None},
+    ]
+    monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
+    meta = VideoMeta({"imdb_id": "tt0000001", "name": "庆余年",
+                      "name_zh": "庆余年", "name_en": "Joy of Life",
+                      "type": "series"})
+    svc = ss.StreamService(db_path=service_env)
+    streams, reason = await svc._with_drpys([], meta, "series", 1, 1, "网盘未命中")
+    assert len(streams) == 1
+    assert streams[0]["url"] == "https://media.test/1.mp4"
+    assert streams[0]["behaviorHints"]["proxyHeaders"]["request"] == {
+        "Referer": "https://drpys.test"}
+    assert "drpys" in reason
+
+
+@pytest.mark.asyncio
+async def test_stremio_fallback_drops_failed_checks(service_env, monkeypatch):
+    """开启可达性检查后，HTTP 530 的链接不得返回给 Stremio（同源另一条通过也不行）。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 3,
+        "DRPYS_CHECK": True}))
+    links = [
+        {"source": "源A", "title": "奥德赛 第1集", "play_title": "第1集",
+         "url": "https://media.test/ok.mp4", "headers": {},
+         "check": {"ok": True, "status": 206, "error": None, "ms": 10}},
+        {"source": "源A", "title": "奥德赛 第2集", "play_title": "第2集",
+         "url": "https://media.test/530.mp4", "headers": {},
+         "check": {"ok": False, "status": 530, "error": "HTTP 530", "ms": 10}},
+    ]
+    monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
+    meta = VideoMeta({"name": "奥德赛", "name_zh": "奥德赛", "type": "movie"})
+    streams = await ss.StreamService(db_path=service_env)._drpys_streams(
+        meta, "movie", None, None)
+    assert [s["url"] for s in streams] == ["https://media.test/ok.mp4"]
+
+
+@pytest.mark.asyncio
+async def test_stremio_fallback_shows_movie_name_and_metadata(service_env, monkeypatch):
+    """流的标题/描述要显示实际匹配片名与 TMDB 期望片名，并展示可用元数据。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 3,
+        "DRPYS_CHECK": True}))
+    links = [{
+        "source": "源A", "title": "误匹配的乱世佳人", "play_title": "第1集",
+        "play_from": "线路1", "url": "https://media.test/1.mp4", "headers": {},
+        "meta": {"quality": "1080P", "year": "2024"},
+        "check": {"ok": True, "status": 206,
+                  "meta": {"duration": "2:02:00", "size": "5.0GB"}},
+    }]
+    monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
+    meta = VideoMeta({"name": "奥德赛", "name_zh": "奥德赛", "type": "movie"})
+    stream = (await ss.StreamService(db_path=service_env)._drpys_streams(
+        meta, "movie", None, None))[0]
+    assert stream["title"] == "误匹配的乱世佳人 · 第1集"
+    desc = stream["description"]
+    assert "影片：误匹配的乱世佳人" in desc
+    assert "TMDB：奥德赛" in desc
+    assert "分集：第1集" in desc
+    assert "线路：线路1" in desc
+    assert "可达性" not in desc  # 检查状态只用于过滤，不向用户展示
+    assert "时长：2:02:00" in desc and "大小：5.0GB" in desc
+    assert "清晰度/备注：1080P" in desc and "年份：2024" in desc
+
+
+def test_format_label_is_human_readable():
+    assert dc.format_label("application/vnd.apple.mpegurl") == "M3U8"
+    assert dc.format_label("video/mp4; codecs=avc1") == "MP4"
+    assert dc.format_label("application/octet-stream") == ""
+
+
+@pytest.mark.asyncio
+async def test_stremio_fallback_maps_legacy_mime_in_check_meta(
+        service_env, monkeypatch):
+    """旧缓存的 content_type 仍需映射成用户能懂的格式名。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 3,
+        "DRPYS_CHECK": True}))
+    links = [{
+        "source": "源A", "title": "奥德赛", "url": "https://media.test/1.m3u8",
+        "headers": {}, "check": {"ok": True, "status": 200,
+                                 "meta": {"content_type": "application/vnd.apple.mpegurl"}},
+    }]
+    monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
+    meta = VideoMeta({"name": "奥德赛", "type": "movie"})
+    desc = (await ss.StreamService(db_path=service_env)._drpys_streams(
+        meta, "movie", None, None))[0]["description"]
+    assert "格式：M3U8" in desc
+    assert "application/vnd.apple.mpegurl" not in desc
+
+
+def test_drpys_meta_line_ignores_unusable_values():
+    assert ss._drpys_meta_line({
+        "meta": {"quality": "4K"},
+        "check": {"meta": {"size": "1.2GB", "duration": "", "year": None}},
+    }) == "元数据：清晰度/备注：4K · 大小：1.2GB"
+    assert ss._drpys_meta_line({"meta": {}, "check": None}) == ""
+
+
+@pytest.mark.asyncio
+async def test_stremio_fallback_off_without_password(service_env, monkeypatch):
+    monkeypatch.setattr(settings, "_cache", {
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True, "DRPYS_API_PWD": ""})
+    meta = VideoMeta({"name": "庆余年", "type": "series"})
+    assert await ss.StreamService(db_path=service_env)._drpys_streams(
+        meta, "series", 1, 1) == []
+
+
+def _stremio_user(path, monkeypatch):
+    """建一个未绑定网盘 Cookie 的 Pro 用户，并把路由 service 指向测试库。"""
+    from app.auth import hash_password, new_stream_token
+
+    user = db.create_user(path, "nocookie@test.io", hash_password("password123"),
+                          "user", "pro", new_stream_token())
+    monkeypatch.setattr(config, "BASE_URL", "http://app.test")
+    monkeypatch.setattr(sr, "service", ss.StreamService(db_path=path))
+    return user
+
+
+@pytest.mark.asyncio
+async def test_get_streams_without_cookie_still_returns_drpys(service_env, monkeypatch):
+    """未绑定网盘 Cookie：跳过网盘 Provider，但仍查 drpys 并返回直链。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 2}))
+
+    async def fake_fetch_meta(*args, **kwargs):
+        return VideoMeta({"imdb_id": "tt0000001", "name": "庆余年",
+                          "name_zh": "庆余年", "type": "movie"})
+
+    monkeypatch.setattr(ss, "fetch_meta", fake_fetch_meta)
+    links = [{"source": "源A", "title": "庆余年", "url": "https://media.test/1.mp4",
+              "headers": {}, "check": None}]
+    monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
+
+    svc = ss.StreamService(db_path=service_env)
+
+    def no_provider(*args, **kwargs):
+        raise AssertionError("无 Cookie 不应创建网盘 Provider")
+
+    monkeypatch.setattr(svc, "create_provider", no_provider)
+    streams, reason = await svc.get_streams("movie", "tt0000001", cookie="")
+    assert [s["url"] for s in streams] == ["https://media.test/1.mp4"]
+    assert "drpys" in reason
+    assert _FakePlayUrlService.last_kwargs["playable_only"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_streams_without_cookie_skips_meta_when_drpys_off(
+        service_env, monkeypatch):
+    """无 Cookie 且 drpys 不可用时，连 TMDB 也不请求（零外部请求）。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True, "DRPYS_API_PWD": ""}))
+
+    async def fail_meta(*args, **kwargs):
+        raise AssertionError("drpys 关闭时不应请求 TMDB")
+
+    monkeypatch.setattr(ss, "fetch_meta", fail_meta)
+    svc = ss.StreamService(db_path=service_env)
+
+    def no_provider(*args, **kwargs):
+        raise AssertionError("无 Cookie 不应创建网盘 Provider")
+
+    monkeypatch.setattr(svc, "create_provider", no_provider)
+    streams, reason = await svc.get_streams("movie", "tt0000001", cookie="")
+    assert streams == []
+    assert "未绑定网盘 Cookie" in reason
+
+
+def test_stremio_route_no_cookie_returns_drpys_then_guide(service_env, monkeypatch):
+    """Stremio 端点：无 Cookie 返回 drpys 直链，绑定引导只附在后面。"""
+    user = _stremio_user(service_env, monkeypatch)
+
+    async def fake_fetch_meta(*args, **kwargs):
+        return VideoMeta({"imdb_id": "tt0000001", "name": "庆余年",
+                          "name_zh": "庆余年", "type": "movie"})
+
+    monkeypatch.setattr(ss, "fetch_meta", fake_fetch_meta)
+    links = [{"source": "源A", "title": "庆余年", "url": "https://media.test/1.mp4",
+              "headers": {}, "check": None}]
+    monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
+
+    r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0000001.json")
+    streams = r.json()["streams"]
+    assert [s["url"] for s in streams if "url" in s] == ["https://media.test/1.mp4"]
+    assert any(s.get("externalUrl", "").endswith("/panel") for s in streams)
+    assert streams[-1]["externalUrl"].endswith("/panel")
+    assert "drpys" in r.headers["X-Addon-Status"]
+
+
+def test_stremio_route_no_cookie_drpys_empty_reports_accurate_status(
+        service_env, monkeypatch):
+    """drpys 已开启但没找到可播放直链：状态不得暗示“必须绑定 Cookie”。"""
+    user = _stremio_user(service_env, monkeypatch)
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret"}))
+
+    async def fake_fetch_meta(*args, **kwargs):
+        return VideoMeta({"imdb_id": "tt0000001", "name": "庆余年",
+                          "name_zh": "庆余年", "type": "movie"})
+
+    monkeypatch.setattr(ss, "fetch_meta", fake_fetch_meta)
+    monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService([]))
+    r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0000001.json")
+    status = unquote(r.headers["X-Addon-Status"])
+    assert "未找到可播放的 drpys 直链" in status
+    assert "请在控制面板绑定" not in status
+    streams = r.json()["streams"]
+    assert len(streams) == 1
+    assert streams[0]["externalUrl"].endswith("/panel")
+
+
+def test_stremio_route_no_cookie_without_drpys_shows_guide_only(
+        service_env, monkeypatch):
+    """drpys 关闭且无 Cookie：保持原有绑定引导，不触发 TMDB。"""
+    user = _stremio_user(service_env, monkeypatch)
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True, "DRPYS_API_PWD": ""}))
+
+    async def fail_meta(*args, **kwargs):
+        raise AssertionError("drpys 关闭时不应请求 TMDB")
+
+    monkeypatch.setattr(ss, "fetch_meta", fail_meta)
+    r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0000001.json")
+    streams = r.json()["streams"]
+    assert len(streams) == 1
+    assert streams[0]["externalUrl"].endswith("/panel")

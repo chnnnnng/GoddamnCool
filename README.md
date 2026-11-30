@@ -51,6 +51,11 @@
   任务页统一展示转存结果（不再区分是否关联 Stremio）；
   产品名称统一为 `APP_NAME`（默认 `GoddamnCool!`，页面标题/顶栏/Add-on 显示名）；
   搜索页底部常驻**合规声明**
+- **drpys 直链取链（阶段 8）**：接入自部署 drpys 服务（`/config` → 搜索 → `ac=detail` →
+  `flag/play`），只保留 `parse=0` 的可直接播放链接（连同请求头），按标题相关性排序、
+  多源配额均分、可选 HEAD/GET 可达性检查与源可用度上报；提供登录可用的
+  `POST /api/play-urls/search`，并在网盘未命中/置信度不足时把直链追加到 Stremio 片源
+  （`behaviorHints.proxyHeaders`，剧集按季集过滤）。与 PanSou 的「需转存分享」互补，无需转存
 
 ## 快速开始
 
@@ -105,6 +110,11 @@ app/                  # 后端：纯 JSON API + 静态资源服务（前后端�
 │   ├── search_chains.py   # BaseSearchChain / AISearchChain（AI 链叠加 SKIM→DEEPPARSE）
 │   └── __init__.py
 ├── search_routes.py   # 搜索相关 HTTP 路由（/api/candidates/*，需鉴权）
+├── play_urls/         # drpys 直链取链域：client（协议/解析/检查）+ service（编排）
+│   ├── client.py      # /config → 搜索 → detail → play，直链过滤/标题排序/可达性检查
+│   ├── models.py      # DirectPlayLink（源/线路/分集/URL/请求头/检查结果）
+│   └── service.py     # 多源取链编排 + 缓存 + 统计 + 源可用度上报
+├── play_url_routes.py # drpys 直链 API（/api/play-urls/*，需登录）
 ├── stremio_routes.py  # /s/{stream_token}/manifest.json + /stream/{type}/{id}.json
 ├── stream_service.py  # Stream 业务编排：IMDb ID → MetaProvider → 网盘匹配 → Stremio Stream
 ├── transfer_worker.py # 转存 Worker（后台 asyncio 线程，六态状态机）
@@ -272,6 +282,48 @@ PanSou 无鉴权，任何人可用此实例搜索（响应为 KB 级 JSON，流�
   `APP_NAME`（默认 `GoddamnCool!`，`.env` 可改）；
 - **合规声明**：搜索页底部常驻——本工具仅聚合第三方公开分享链接，不存储
   任何资源文件，请仅转存您拥有合法权利的内容。
+
+## 阶段 8 使用说明：drpys 直链取链
+
+- **前置条件**：自部署 [drpys](https://github.com) 服务可用，并在 `.env`（或 Admin 面板）
+  配置 `DRPYS_BASE_URL` 与 `DRPYS_API_PWD`。**未配置密码时 Stremio 不会发起任何外部请求**。
+  若需源可用度上报，再配 `DRPYS_ADMIN_USER` / `DRPYS_ADMIN_PASS`；
+- **HTTP API**：`POST /api/play-urls/search`，需登录（复用 Lite 每日搜索配额，Pro/admin 不限）。
+  请求体 `{"kw": "庆余年 第5季", "limit": 5, "max_links": 20, "check": false}`；
+  也可传 `{"vtype": "series", "id": "tt..."}` 用 TMDB 双语名取链（`kw` 优先）。
+  `limit` 只表示「最多从几个有效源取链」，达到该数量即停止搜后续源；单源命中很多条目
+  （例如一部剧的多季）时，由 `source_item_limit` 单独限制进一步抓取的条目数（默认 6）。
+  可选参数：`sources`/`subs`、`max_sites`、`workers`、`timeout`、`only_ok`、`use_cache`、`source_item_limit`。
+  返回 `links[]`，每条含 `source/title/vod_id/play_from/play_title/url/headers/meta/check`；
+  `headers` 必须原样带给播放器（Stremio 已自动映射为 `proxyHeaders`）；
+  `meta` 是从 drpys 详情/播放响应尽力提取的元数据（清晰度/备注、时长、大小、年份等）；
+- **Stremio 兜底**：网盘未命中、置信度不足或**未绑定网盘 Cookie**时，按
+  `DRPYS_IN_STREMIO` 与 `DRPYS_STREAM_LINKS` 追加最多 N 条直链流（剧集严格按季集过滤，
+  拿不到集号不返回）。无 Cookie 时不再阻断 drpys 结果：绑定引导流附在直链之后，
+  用户可直接播放直链，也可选择回面板绑定 Cookie；仅当 drpys 未配置/关闭时，
+  才只返回绑定引导，且不会发起 TMDB/网盘请求。
+  流的标题显示 drpys 实际匹配到的影片名，描述同时列出影片名与 TMDB 期望片名
+  （便于识别搜错片），以及分集、线路与可用元数据；可达性只用于服务端过滤，不向用户显示；
+  原有「打开候选资源页」引导流仍保留，转存闭环不受影响；
+- **命令行**：`python scripts/get_play_url.py 新闻联播 --json`，
+  支持 `--source/--sub/--host/--pwd/--limit/--source-item-limit/--max-links/--check/--only-ok/--env-file` 等参数；
+  退出码 0（有结果）/1（无结果）/2（参数错误）；JSON 输出仅含链接，日志写 stderr；
+- **缓存与统计**：直链有时效性，缓存默认 300 秒（`DRPYS_CACHE_TTL`，0 关闭）；
+  调用计入 Admin「API 统计」（kind=`drpys`）；
+- **检查与过滤**：开启 `DRPYS_CHECK=1` 后，Stremio 兜底会**逐条** HEAD/GET 探测并只放行
+  `ok=true` 的链接（530/403/跳过检查的一律不返回给播放器）；API 为保持脚本语义仍按同源
+  抽样检查，`check` 字段会标注每条链接的探测状态。探测时还会尽力读取 `Content-Range`
+  并映射成可读格式名，从 m3u8 `#EXTINF`（仅完整播放列表）或 MP4 `moov/mvhd` 提取时长，
+  合并进 `check.meta` 与流的「元数据」行；拿不到就不显示，不会臆造。
+  格式显示为 `M3U8`/`MP4` 等可读名称，不回显原始 MIME。
+  m3u8 是分片流、没有单一文件大小：播放列表的 `Content-Length` 只是文本大小，
+  因此改为抽样 HEAD 前 3 个分片按均大小估算总量，显示为「约 x.xGB」；
+  master 播放列表（只有 `#EXT-X-STREAM-INF`）会自动进入码率最高的变体再取元数据；
+  拿不到分片大小时不显示；
+- **排序**：返回给 API 与 Stremio 的链接按「匹配度 → 大小 → 时长」排列
+  （片名越贴合搜索词越靠前；同匹配度下大的、时长长的优先）。
+- **已知限制**：`parse=1`（需二次解析）的结果一律丢弃；可达性检查是服务端探测，会拦截
+  私网/回环地址防 SSRF；直链有效性取决于上游源，本项目不存储任何媒体内容。
 
 ## 已知问题与限制
 
