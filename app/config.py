@@ -92,6 +92,15 @@ LITE_DAILY_TRANSFER_LIMIT: int = int(os.environ.get("LITE_DAILY_TRANSFER_LIMIT",
 LITE_DAILY_STREAMING_LIMIT: int = int(os.environ.get("LITE_DAILY_STREAMING_LIMIT", "50"))
 # Lite 用户每日 Stremio 目录搜索次数上限（Pro/管理员不限；管理员可在 /admin 页面在线修改）
 LITE_DAILY_STREMIO_SEARCH_LIMIT: int = int(os.environ.get("LITE_DAILY_STREMIO_SEARCH_LIMIT", "50"))
+# 反滥用：异常频率 / 多地登录时临时封禁账号（管理员不受限）。
+# 阈值刻意留足正常客户端余量：实测 Stremio 原生客户端浏览目录峰值约 46 次/分钟，
+# 而取流峰值仅 4 次/分钟，因此洪泛阈值 300、高价请求阈值 20。
+ABUSE_GUARD_ENABLED: bool = os.environ.get("ABUSE_GUARD_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+ABUSE_BAN_HOURS: int = int(os.environ.get("ABUSE_BAN_HOURS", "6"))
+ABUSE_RATE_LIMIT: int = int(os.environ.get("ABUSE_RATE_LIMIT", "300"))
+ABUSE_HEAVY_LIMIT: int = int(os.environ.get("ABUSE_HEAVY_LIMIT", "20"))
+ABUSE_IP_LIMIT: int = int(os.environ.get("ABUSE_IP_LIMIT", "4"))
+ABUSE_IP_WINDOW: int = int(os.environ.get("ABUSE_IP_WINDOW", "600"))
 # 搜索结果与分享详情缓存有效期（秒，默认 1 天）；0 关闭缓存
 SEARCH_CACHE_TTL: float = float(os.environ.get("SEARCH_CACHE_TTL", str(86400)))
 # 搜索后对"有效"候选做内容解析的最大条数

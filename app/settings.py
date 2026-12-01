@@ -19,6 +19,12 @@ EDITABLE: dict[str, type] = {
     "LITE_DAILY_TRANSFER_LIMIT": int,  # Lite 用户每日转存次数上限
     "LITE_DAILY_STREAMING_LIMIT": int, # Lite 用户每日 Stremio 在线播放次数上限
     "LITE_DAILY_STREMIO_SEARCH_LIMIT": int,  # Lite 用户每日 Stremio 目录搜索次数上限
+    "ABUSE_GUARD_ENABLED": bool,    # 反滥用总开关
+    "ABUSE_BAN_HOURS": int,         # 触发后临时封禁小时数
+    "ABUSE_RATE_LIMIT": int,        # 全部 /s/ 与 /api/ 请求每分钟上限（0 关闭）
+    "ABUSE_HEAVY_LIMIT": int,       # 取流/搜索/转存等高价请求每分钟上限（0 关闭）
+    "ABUSE_IP_LIMIT": int,          # 窗口内允许的不同网络前缀数（0 关闭多地检测）
+    "ABUSE_IP_WINDOW": int,         # 多地检测窗口秒数
     "SEARCH_LIMIT": int,            # 单次搜索返回候选数上限
     "INSPECT_TOP_N": int,           # 普通链：TOP N alive 候选做 inspect_share（规格排序前的匹配度排序上取）
     "MIN_VIDEO_SIZE_H": float,      # 普通链：小于此 GB 数的候选归"存疑"档（0 关闭）
@@ -82,6 +88,12 @@ SETTINGS_META: dict[str, str] = {
     "LITE_DAILY_TRANSFER_LIMIT": "Lite 用户每日转存次数上限（Pro 不限）",
     "LITE_DAILY_STREAMING_LIMIT": "Lite 用户每日 Stremio 在线播放次数上限（Pro 不限）",
     "LITE_DAILY_STREMIO_SEARCH_LIMIT": "Lite 用户每日 Stremio 目录搜索次数上限（Pro 不限）",
+    "ABUSE_GUARD_ENABLED": "反滥用总开关：检测到异常频率或多地登录时临时封禁账号（管理员不受限）",
+    "ABUSE_BAN_HOURS": "触发反滥用后的临时封禁小时数（默认 6，范围 1~720）",
+    "ABUSE_RATE_LIMIT": "同一用户每分钟全部请求上限（洪泛兜底；0 关闭，默认 300）",
+    "ABUSE_HEAVY_LIMIT": "同一用户每分钟取流/搜索/转存等高成本请求上限（0 关闭，默认 20）",
+    "ABUSE_IP_LIMIT": "同一用户短时间允许多少个不同网络（IPv4 /24、IPv6 /48；0 关闭多地检测，默认 4）",
+    "ABUSE_IP_WINDOW": "多地检测的时间窗口（秒，默认 600，即 10 分钟）",
     "SEARCH_LIMIT": "单次搜索返回的候选数量上限",
     "INSPECT_TOP_N": "普通链：TOP N alive 候选做 inspect_share（按匹配度降序取，admin 可配）",
     "MIN_VIDEO_SIZE_H": "普通链：内容体积小于此 GB 数的候选归「存疑」档（0 关闭体积筛选）",

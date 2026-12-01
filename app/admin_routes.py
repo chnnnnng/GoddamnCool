@@ -28,6 +28,9 @@ async def list_users(request: Request):
         users.append({
             "id": u["id"], "email": u["email"], "role": u["role"],
             "tier": u["tier"], "disabled": bool(u["disabled"]),
+            "banned_until": float(u.get("banned_until") or 0),
+            "ban_reason": u.get("ban_reason") or "",
+            "ban_count": int(u.get("ban_count") or 0),
             "created_at": u["created_at"], "stream_token": u["stream_token"],
             "save_dir": u.get("save_dir") or "",
             "quota_used": db.get_search_count(config.DB_PATH, u["id"]),
@@ -99,7 +102,12 @@ async def modify_user(request: Request, user_id: str):
         if len(body["password"] or "") < 8:
             return JSONResponse({"detail": "密码至少 8 位"}, status_code=400)
         updates["password_hash"] = hash_password(body["password"])
+    unban = body.get("unban") is True
+    if unban:
+        db.unban_user(config.DB_PATH, user_id)  # 解除反滥用临时封禁
     if not updates:
+        if unban:
+            return {"ok": True}
         return JSONResponse({"detail": "没有需要修改的字段"}, status_code=400)
     db.update_user(config.DB_PATH, user_id, **updates)
     if updates.get("disabled"):
@@ -200,6 +208,15 @@ async def prune_api_stats(request: Request):
     days = max(1, min(days, 365))
     removed = db.prune_api_calls(config.DB_PATH, keep_days=days)
     return {"removed": removed, "keep_days": days}
+
+
+@router.get("/api/admin/abuse-events")
+async def list_abuse_events(request: Request):
+    """管理员：最近 50 条反滥用触发记录（便于复核误判、调整阈值）。"""
+    admin, err = require_admin(request)
+    if err:
+        return err
+    return {"events": db.list_abuse_events(config.DB_PATH, limit=50)}
 
 
 @router.get("/api/admin/cache-info")

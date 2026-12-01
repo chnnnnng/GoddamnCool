@@ -14,6 +14,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from . import config, db, settings
+from . import abuse
 from .auth import (SESSION_TTL, hash_password, new_session_token,
                    new_stream_token, require_user, verify_password)
 from .web_routes import page
@@ -70,6 +71,11 @@ async def login(request: Request):
         return JSONResponse({"detail": "邮箱或密码错误"}, status_code=401)
     if user["disabled"]:
         return JSONResponse({"detail": "账号已被禁用"}, status_code=403)
+    message = abuse.ban_message(user)
+    if message:
+        return JSONResponse(
+            {"detail": message, "banned_until": abuse.ban_until(user)},
+            status_code=403)
     token = new_session_token()
     db.create_session(config.DB_PATH, token, user["id"], SESSION_TTL)
     return {"token": token,

@@ -121,6 +121,32 @@ def init(db_path: str, secret_key: str) -> None:
         ucols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
         if "save_dir" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN save_dir TEXT NOT NULL DEFAULT ''")
+        # 临时封禁（反滥用）：banned_until 为 unix ts，0 表示未封禁；
+        # disabled 仍是管理员永久禁用，两者独立。
+        if "banned_until" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN "
+                      "banned_until REAL NOT NULL DEFAULT 0")
+        if "ban_reason" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN "
+                      "ban_reason TEXT NOT NULL DEFAULT ''")
+        if "ban_count" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN "
+                      "ban_count INTEGER NOT NULL DEFAULT 0")
+        # 反滥用审计：每次触发封禁都留痕，便于事后复核误判与调参。
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS abuse_events (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   user_id TEXT NOT NULL,
+                   kind TEXT NOT NULL,               -- rate / heavy / ip
+                   detail TEXT NOT NULL DEFAULT '',  -- 触发详情（阈值/计数）
+                   ip TEXT NOT NULL DEFAULT '',      -- 触发请求的客户端 IP
+                   created_at TEXT DEFAULT (datetime('now', 'localtime'))
+               )"""
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_abuse_events_created "
+                  "ON abuse_events(created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_abuse_events_user "
+                  "ON abuse_events(user_id)")
         c.execute(
             """CREATE TABLE IF NOT EXISTS sessions (
                    token_hash TEXT PRIMARY KEY,      -- sha256(token) 十六进制
@@ -845,7 +871,58 @@ def delete_user(db_path: str, user_id: str) -> bool:
             c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             c.execute("DELETE FROM user_cookies WHERE user_id = ?", (user_id,))
             c.execute("DELETE FROM daily_usage WHERE user_id = ?", (user_id,))
+            c.execute("DELETE FROM abuse_events WHERE user_id = ?", (user_id,))
     return cur.rowcount > 0
+
+
+# ---- 反滥用：临时封禁与审计事件 ----
+
+def ban_user(db_path: str, user_id: str, hours: float, reason: str = "",
+             kind: str = "", ip: str = "") -> float:
+    """临时封禁用户，返回解封时间（unix ts）。重复封禁以最后一次为准。"""
+    until = time.time() + max(1.0, float(hours)) * 3600
+    with _lock, _conn(db_path) as c:
+        c.execute(
+            """UPDATE users SET banned_until = ?, ban_reason = ?,
+                   ban_count = ban_count + 1
+               WHERE id = ?""",
+            (until, reason, user_id),
+        )
+        c.execute(
+            """INSERT INTO abuse_events (user_id, kind, detail, ip)
+               VALUES (?, ?, ?, ?)""",
+            (user_id, kind, reason, ip),
+        )
+    return until
+
+
+def unban_user(db_path: str, user_id: str) -> bool:
+    with _lock, _conn(db_path) as c:
+        cur = c.execute(
+            "UPDATE users SET banned_until = 0, ban_reason = '' WHERE id = ?",
+            (user_id,))
+    return cur.rowcount > 0
+
+
+def list_abuse_events(db_path: str, limit: int = 50) -> list[dict]:
+    """最近的反滥用触发记录（带邮箱，供管理页展示）。"""
+    with _lock, _conn(db_path) as c:
+        rows = c.execute(
+            """SELECT e.id, e.user_id, u.email, e.kind, e.detail, e.ip,
+                      e.created_at
+                 FROM abuse_events e LEFT JOIN users u ON u.id = e.user_id
+                ORDER BY e.id DESC LIMIT ?""",
+            (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def prune_abuse_events(db_path: str, keep_days: int = 90) -> int:
+    """清理 N 天前的反滥用记录，返回删除数。"""
+    with _lock, _conn(db_path) as c:
+        return c.execute(
+            """DELETE FROM abuse_events
+               WHERE created_at < datetime('now', 'localtime', ?)""",
+            (f"-{keep_days} days",)).rowcount
 
 
 # ---- 会话（token 明文不落库，仅存 sha256） ----

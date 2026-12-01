@@ -12,6 +12,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from . import config, db
+from . import abuse
 
 # 会话有效期（秒）：30 天
 SESSION_TTL = 30 * 86400
@@ -66,10 +67,15 @@ def resolve_user(request: Request) -> dict | None:
 
 
 def require_user(request: Request) -> tuple[dict | None, JSONResponse | None]:
-    """要求已登录。失败返回 (None, 401)。"""
+    """要求已登录且未被临时封禁。失败返回 (None, 401/403)。"""
     user = resolve_user(request)
     if user is None:
         return None, JSONResponse({"detail": "请先登录"}, status_code=401)
+    message = abuse.ban_message(user)
+    if message:
+        return None, JSONResponse(
+            {"detail": message, "banned_until": abuse.ban_until(user)},
+            status_code=403)
     return user, None
 
 

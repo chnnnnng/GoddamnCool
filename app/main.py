@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from . import config, db, settings
+from . import abuse
 from .admin_routes import router as admin_router
 from .auth_routes import router as auth_router
 from .play_url_routes import router as play_url_router
@@ -35,6 +36,32 @@ class NoStoreStaticFiles(StaticFiles):
         resp = super().file_response(*args, **kwargs)
         resp.headers["Cache-Control"] = "no-store"
         return resp
+
+
+@app.middleware("http")
+async def abuse_guard(request, call_next):
+    """反滥用入口：频率/多地检测，命中即临时封禁（manifest 始终放行）。"""
+    path = request.url.path
+    if (request.method == "OPTIONS"
+            or not (path.startswith("/s/") or path.startswith("/api/"))):
+        return await call_next(request)
+    # manifest 极轻且决定插件是否可用：封禁期间也放行，避免 Stremio 直接判定失效
+    if path.startswith("/s/") and path.endswith("/manifest.json"):
+        return await call_next(request)
+    user = abuse.user_from_request(request)
+    if not user or user.get("role") == "admin":
+        return await call_next(request)  # 未认证交给路由；管理员不参与反滥用
+    if not abuse.enabled():
+        return await call_next(request)  # 总开关关闭：停止检测，也不再拦截已有封禁
+    message = abuse.ban_message(user)
+    if message:
+        return abuse.blocked_response(path, message, abuse.ban_until(user))
+    trigger = abuse.record(user, request)
+    if trigger:
+        message, until = abuse.apply_ban(user, trigger, abuse.client_ip(request))
+        if message:
+            return abuse.blocked_response(path, message, until)
+    return await call_next(request)
 
 
 app.include_router(stremio_router)

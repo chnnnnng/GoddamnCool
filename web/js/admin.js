@@ -23,8 +23,13 @@
     return api('/api/admin/users/' + userId, { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body) })
-      .then(function () { showMsg(okMsg, true); loadUsers(); })
+      .then(function () { showMsg(okMsg, true); loadUsers(); loadAbuse(); })
       .catch(function (e) { showMsg(e.message, false); });
+  }
+
+  function banText(u) {
+    if (!u.banned_until || u.banned_until * 1000 <= Date.now()) return '';
+    return '封禁至 ' + new Date(u.banned_until * 1000).toLocaleString();
   }
 
   function renderUsers(users) {
@@ -33,17 +38,20 @@
     if (!users.length) {
       var tr0 = el('tr');
       var td0 = el('td', 'meta', '无匹配用户');
-      td0.colSpan = 4;
+      td0.colSpan = 5;
       tr0.appendChild(td0);
       tbody.appendChild(tr0);
       return;
     }
     users.forEach(function (u) {
       var tr = el('tr');
-      if (u.disabled) tr.style.opacity = '.5';
+      var banned = banText(u);
+      if (u.disabled || banned) tr.style.opacity = '.5';
       tr.appendChild(el('td', null, u.email));
       tr.appendChild(el('td', null, u.role === 'admin' ? '管理员' : '用户'));
       tr.appendChild(el('td', null, u.tier === 'pro' ? 'Pro' : 'Lite'));
+      tr.appendChild(el('td', banned ? 'bad' : null,
+        u.disabled ? '已禁用' : (banned || '正常')));
       var ops = el('td', 'wrap');
       ops.appendChild(opBtn('详情', function () { openUserModal(u); }));
       tr.appendChild(ops);
@@ -62,7 +70,12 @@
     }
     kvRow('角色', u.role === 'admin' ? '管理员' : '用户');
     kvRow('级别', u.tier === 'pro' ? 'Pro' : 'Lite');
-    kvRow('状态', u.disabled ? '已禁用' : '正常');
+    var banned = banText(u);
+    kvRow('状态', u.disabled ? '已禁用' : (banned || '正常'));
+    if (banned) {
+      kvRow('封禁原因', u.ban_reason || '');
+      kvRow('累计触发', String(u.ban_count || 0) + ' 次');
+    }
     kvRow('网盘', u.cookie_bound ? '夸克网盘 - 已绑定' : '未绑定');
     kvRow('今日搜索', String(u.quota_used));
     kvRow('今日转存', String(u.transfer_used));
@@ -82,6 +95,10 @@
     ops.appendChild(opBtn(u.disabled ? '启用' : '禁用',
       function () { return act(u.id, { disabled: !u.disabled },
         u.disabled ? '已启用' : '已禁用（会话已清除）'); }));
+    if (banned) {
+      ops.appendChild(opBtn('解除临时封禁',
+        function () { return act(u.id, { unban: true }, '已解除临时封禁'); }));
+    }
     ops.appendChild(opBtn('重置密码', function () {
       var pw = prompt('输入新密码（至少 8 位）');
       if (pw === null) return;
@@ -358,8 +375,51 @@
       });
   }
 
+  // ---- 反滥用记录 ----
+
+  var ABUSE_LABEL = {
+    rate: '请求过频',
+    heavy: '取流/搜索过频',
+    ip: '多地网络',
+  };
+
+  function loadAbuse() {
+    var tbody = document.getElementById('abuse-rows');
+    api('/api/admin/abuse-events')
+      .then(function (r) {
+        var events = r.events || [];
+        tbody.textContent = '';
+        if (!events.length) {
+          var tr0 = el('tr');
+          var td0 = el('td', 'meta', '暂无触发记录');
+          td0.colSpan = 5;
+          tr0.appendChild(td0);
+          tbody.appendChild(tr0);
+          return;
+        }
+        events.forEach(function (e) {
+          var tr = el('tr');
+          tr.appendChild(el('td', 'meta', e.created_at || ''));
+          tr.appendChild(el('td', null, e.email || e.user_id || ''));
+          tr.appendChild(el('td', 'bad', ABUSE_LABEL[e.kind] || e.kind || ''));
+          tr.appendChild(el('td', null, e.detail || ''));
+          tr.appendChild(el('td', 'meta', e.ip || ''));
+          tbody.appendChild(tr);
+        });
+      })
+      .catch(function () {
+        tbody.textContent = '';
+        var tr0 = el('tr');
+        var td0 = el('td', 'meta', '加载失败');
+        td0.colSpan = 5;
+        tr0.appendChild(td0);
+        tbody.appendChild(tr0);
+      });
+  }
+
   loadUsers();
   loadConfig();
   loadCache();
   loadStats();
+  loadAbuse();
 })();
