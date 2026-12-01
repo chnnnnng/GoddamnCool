@@ -135,9 +135,83 @@ def is_playable_url(url) -> bool:
 
     drpys 源偶尔返回 magnet:/push:// 等地址，脚本 API 仍原样输出；
     但播放器用不了，兜底取链时要尽早排除，避免占用源配额和链接配额。
+    另外部分源把「在线播放网页」也标成 parse=0（如 *.html），Stremio
+    无法直接播放，提前按后缀排除；真正的 HLS 代理链可能是 .php 或无后缀，
+    不能一刀切，交给可达性检查按 Content-Type 判定。
     """
     value = str(url or "").strip().lower()
-    return value.startswith(("http://", "https://"))
+    if not value.startswith(("http://", "https://")):
+        return False
+    path = urlsplit(value).path
+    return not path.endswith((".html", ".htm", ".shtml", ".xhtml"))
+
+
+_HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
+
+
+def looks_like_webpage(url: str, content_type) -> bool:
+    """是否为网页而不是媒体：HTML Content-Type，或明显的网页后缀。"""
+    ctype = str(content_type or "").split(";", 1)[0].strip().lower()
+    if ctype in _HTML_CONTENT_TYPES:
+        return True
+    path = urlsplit(str(url or "")).path.lower()
+    return path.endswith((".html", ".htm", ".shtml", ".xhtml"))
+
+
+# 清晰度/画质排序：数字分辨率最可靠，其次蓝光/超清/高清等中文备注。
+_QUALITY_4K_RE = re.compile(r"(?:2160p|3840x2160|\b4k\b|\buhd\b)", re.IGNORECASE)
+_QUALITY_1080_RE = re.compile(r"(?:1080[pi]?|1920x1080)", re.IGNORECASE)
+_QUALITY_720_RE = re.compile(r"(?:720p?|1280x720)", re.IGNORECASE)
+_QUALITY_SD_RE = re.compile(r"(?:576p?|480p?|360p?|640x360)", re.IGNORECASE)
+_QUALITY_BLURAY_RE = re.compile(r"(?:蓝光|blu-?ray|remux)", re.IGNORECASE)
+_QUALITY_HD_RE = re.compile(r"(?:超清|高清|\bhd\b)", re.IGNORECASE)
+# 枪版/抢先版画质最差，即使标题里同时带「高清」也应排在正常片源之后。
+_QUALITY_CAM_RE = re.compile(
+    r"(?:枪版|抢版|抢先版|影院版|偷拍|"
+    r"\b(?:cam|hdcam|ts|hdts|tc|hdtc)\b)", re.IGNORECASE)
+
+
+def quality_score(*values) -> int:
+    """从标题/线路/元数据估算画质，数值越大越好；未知返回 0，枪版返回 -1。"""
+    text = " ".join(str(value or "") for value in values)
+    if _QUALITY_CAM_RE.search(text):
+        return -1
+    if _QUALITY_4K_RE.search(text):
+        return 5
+    if _QUALITY_1080_RE.search(text):
+        return 4
+    if _QUALITY_BLURAY_RE.search(text):
+        return 4
+    if _QUALITY_720_RE.search(text):
+        return 3
+    if _QUALITY_HD_RE.search(text):
+        return 3
+    if _QUALITY_SD_RE.search(text):
+        return 2
+    return 0
+
+
+_EXTRA_FEATURE_RE = re.compile(
+    r"(?:预告|花絮|片花|特辑|幕后|采访|彩蛋|解说|制作特辑)")
+
+
+def is_extra_feature(title) -> bool:
+    """播放项是否为预告/花絮等非正片内容；这类链接不应占用流配额。"""
+    return bool(_EXTRA_FEATURE_RE.search(str(title or "")))
+
+
+def format_score(url: str, label: str = "") -> int:
+    """播放格式优先级：HLS > 常见视频容器 > DASH/未知。"""
+    path = str(url or "").lower().split("?", 1)[0]
+    text = f"{path} {str(label or '').lower()}"
+    if ".m3u8" in text or "mpegurl" in text:
+        return 3
+    if any(ext in text for ext in (".mp4", ".m4v", ".mkv", ".webm", ".flv")):
+        return 2
+    if ".mpd" in text or "dash" in text:
+        return 1
+    return 0
+
 
 
 def api_url(api: str, extend: str = "", **params) -> str:
@@ -486,6 +560,8 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
     for flag, play_title, play_id in parse_play_items(vod):
         if len(results) >= max_links:
             break
+        if is_extra_feature(play_title):
+            continue
         if episode is not None \
                 and name_parser.parse(str(play_title or "")).episode != episode:
             continue
@@ -892,10 +968,17 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                 resp = await client.head(url, headers=request_headers, timeout=timeout)
                 status = resp.status_code
                 if status < 400:
+                    content_type = resp.headers.get("content-type")
+                    if looks_like_webpage(url, content_type) and not is_playlist:
+                        return {"ok": False, "status": status,
+                                "error": "网页播放页，不是可播放直链",
+                                "meta": {}, "ms": int((time.monotonic() - started) * 1000)}
                     meta.update(_meta_from_headers(
                         resp.headers, status, include_size=not is_playlist))
                     head_ok_status = status
-                    if not metadata or not (is_playlist or is_mp4):
+                    # 普通视频头 HEAD 通过即可；HLS 即使不需要元数据也要读一小段，
+                    # 确认返回的真的是 #EXTM3U 而不是伪装成 m3u8 的错误页。
+                    if not is_playlist and not (metadata and is_mp4):
                         # Stremio 只需判断可达；跳过 GET/分片探测，省几秒等待
                         return {"ok": True, "status": status, "error": None,
                                 "meta": meta,
@@ -912,6 +995,12 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                                          timeout=timeout) as resp:
                     status = resp.status_code
                     if status < 400:
+                        content_type = resp.headers.get("content-type")
+                        if (not is_playlist
+                                and looks_like_webpage(url, content_type)):
+                            return {"ok": False, "status": status,
+                                    "error": "网页播放页，不是可播放直链",
+                                    "meta": {}, "ms": int((time.monotonic() - started) * 1000)}
                         meta.update(_meta_from_headers(
                         resp.headers, status, include_size=not is_playlist))
                         if is_playlist:
@@ -920,9 +1009,16 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                             playlist_limit = _M3U8_META_LIMIT
                             raw = await _read_limited(resp, playlist_limit)
                             text = raw.decode("utf-8", "replace")
-                            meta.update(await _read_m3u8_meta(
-                                client, url, request_headers, timeout, text,
-                                "#EXT-X-ENDLIST" in text or len(raw) < playlist_limit))
+                            if raw:
+                                if "#EXTM3U" not in text.lstrip("\ufeff \t\r\n")[:4096]:
+                                    return {"ok": False, "status": status,
+                                            "error": "不是有效的 HLS 播放列表",
+                                            "meta": {}, "ms": int((time.monotonic() - started) * 1000)}
+                                if metadata:
+                                    meta.update(await _read_m3u8_meta(
+                                        client, url, request_headers, timeout, text,
+                                        "#EXT-X-ENDLIST" in text or len(raw) < playlist_limit))
+                            # 极少数源对 GET 返回空 206；HEAD 已证明可达，无法进一步验证时按可播放处理
                         elif is_mp4:
                             duration = _parse_mp4_duration(
                                 await _read_limited(resp, 128 * 1024))
@@ -937,6 +1033,12 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                         return {"ok": True, "status": status, "error": None,
                                 "meta": meta,
                                 "ms": int((time.monotonic() - started) * 1000)}
+                    if is_playlist:
+                        # HEAD 通过但实际 GET 失败：播放列表不可读，不能当成可播放
+                        return {"ok": False, "status": status,
+                                "error": f"HTTP {status}",
+                                "meta": meta,
+                                "ms": int((time.monotonic() - started) * 1000)}
             last_error, last_status = f"HTTP {status}", status
             if method == "HEAD":
                 continue  # HEAD 失败不代表不可达，降级 GET 再试
@@ -949,7 +1051,7 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
             if method == "HEAD":
                 continue
         break
-    if head_ok_status is not None:
+    if head_ok_status is not None and not is_playlist:
         # HEAD 已通过，只是补读元数据失败：链接仍可播放
         return {"ok": True, "status": head_ok_status, "error": None,
                 "meta": meta, "ms": int((time.monotonic() - started) * 1000)}

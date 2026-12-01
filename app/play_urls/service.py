@@ -35,24 +35,42 @@ def _as_list(value) -> list:
     return [value]
 
 
-def _link_meta_value(link: dict, key: str):
-    """合并 link.meta 与 check.meta，后者（HTTP 探测）优先。"""
-    meta: dict = dict(link.get("meta") or {})
-    check = link.get("check")
-    if isinstance(check, dict):
-        meta.update(check.get("meta") or {})
-    return meta.get(key)
+def sort_links(links: list, keywords, source_order=None) -> list:
+    """展示顺序：可播状态 → 匹配度（小=准）→ 画质 → 源顺序 → 大小 → 时长 → 格式。
 
-
-def sort_links(links: list, keywords) -> list:
-    """展示顺序：匹配度（小=准）→ 大小（大优先）→ 时长（长优先）。"""
+    可达性检查开启时，已验证的链接优先；画质从标题/线路/元数据推断
+    （4K/1080p/720p/蓝光等），避免只按文件大小把低清大文件排在前面。
+    source_order 为 drpys /config 的源顺序（服务端按可用度排序），
+    同画质时优先稳定源。
+    """
     words = [str(word or "") for word in keywords if str(word or "").strip()]
-    return sorted(links, key=lambda link: (
-        min(dc.title_score(str(link.get("title") or ""), word) for word in words)
-        if words else 3,
-        -dc.parse_size(_link_meta_value(link, "size")),
-        -dc.parse_duration(_link_meta_value(link, "duration")),
-    ))
+    order = {str(name): index
+             for index, name in enumerate(source_order or [])}
+
+    def key(link: dict):
+        check = link.get("check")
+        check_rank = 0
+        if isinstance(check, dict) and check.get("ok") is not None:
+            check_rank = 1 if check.get("ok") is True else -1
+        title = str(link.get("title") or "")
+        play_title = str(link.get("play_title") or "")
+        meta: dict = dict(link.get("meta") or {})
+        if isinstance(check, dict):
+            meta.update(check.get("meta") or {})
+        quality = dc.quality_score(
+            title, play_title, str(link.get("play_from") or ""),
+            meta.get("quality"), meta.get("format"))
+        fmt = dc.format_score(str(link.get("url") or ""),
+                              str(meta.get("format") or ""))
+        match = (min(dc.title_score(title, word) for word in words)
+                 if words else 3)
+        source_rank = order.get(str(link.get("source") or ""), len(order))
+        return (-check_rank, match, -quality, source_rank,
+                -dc.parse_size(meta.get("size")),
+                -dc.parse_duration(meta.get("duration")),
+                -fmt, str(link.get("url") or ""))
+
+    return sorted(links, key=key)
 
 
 class PlayUrlService:
@@ -91,7 +109,18 @@ class PlayUrlService:
                 if isinstance(link.get("check"), dict)
                 and link["check"].get("ok") is True
             ]
-        result["links"] = sort_links(result["links"], [keyword])
+        result["links"] = sort_links(result["links"], [keyword],
+                                     result.get("sources"))
+        # 多线路/多候选可能返回完全相同的地址，展示前去重（保留排序最靠前的一条）
+        seen: set = set()
+        unique: list = []
+        for link in result["links"]:
+            url = str(link.get("url") or "")
+            if url and url in seen:
+                continue
+            seen.add(url)
+            unique.append(link)
+        result["links"] = unique
         return result
 
     async def _fetch_all_sites(self, client: httpx.AsyncClient, host: str,
@@ -370,5 +399,6 @@ class PlayUrlService:
                 if error not in merged["errors"]:
                     merged["errors"].append(error)
             merged["checked_sources"] += part.get("checked_sources", 0)
-        merged["links"] = sort_links(merged["links"], unique)[:max_links]
+        merged["links"] = sort_links(
+            merged["links"], unique, merged["sources"])[:max_links]
         return merged

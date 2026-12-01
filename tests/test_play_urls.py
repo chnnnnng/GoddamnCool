@@ -124,8 +124,9 @@ async def test_service_search_filters_parse_and_merges_headers(service_env):
     svc = PlayUrlService(service_env, client_factory=factory)
     result = await svc.search("庆余年 第5季", limit=2, max_links=4)
     assert result["sources"] == ["源A", "源B"]
-    assert len(result["links"]) == 2  # 每源只保留 parse=0 的 p1
-    assert {link["source"] for link in result["links"]} == {"源A", "源B"}
+    # 两个源返回同一直链时只保留一条，避免 Stremio 展示重复流
+    assert len(result["links"]) == 1
+    assert {link["source"] for link in result["links"]} == {"源A"}
     link = result["links"][0]
     assert link["url"] == "https://media.test/1.mp4"
     assert link["play_title"] == "第1集"
@@ -558,6 +559,150 @@ def test_sort_links_by_match_then_size_then_duration():
                           or (link.get("check") or {}).get("meta", {}).get("size"))
             for link in ordered[:3]] == [3 * 1024 ** 3, 2 * 1024 ** 3,
                                           500 * 1024 ** 2]
+
+
+def test_sort_links_prefers_checked_and_higher_quality():
+    links = [
+        {"title": "奥德赛", "play_title": "720p",
+         "url": "https://media.test/a.m3u8",
+         "meta": {"size": "9.0GB"},
+         "check": {"ok": True, "meta": {"format": "M3U8"}}},
+        {"title": "奥德赛", "play_title": "1080p",
+         "url": "https://media.test/b.m3u8",
+         "meta": {"size": "2.0GB"},
+         "check": {"ok": True, "meta": {"format": "M3U8"}}},
+        {"title": "奥德赛", "play_title": "4K",
+         "url": "https://media.test/c.m3u8",
+         "meta": {"size": "1.0GB"},
+         "check": {"ok": True, "meta": {"format": "M3U8"}}},
+        {"title": "奥德赛", "play_title": "1080p",
+         "url": "https://media.test/d.m3u8",
+         "meta": {"size": "5.0GB"},
+         "check": {"ok": False}},
+    ]
+    ordered = sort_links(links, ["奥德赛"])
+    assert [link["url"] for link in ordered] == [
+        "https://media.test/c.m3u8",   # 4K
+        "https://media.test/b.m3u8",   # 1080p
+        "https://media.test/a.m3u8",   # 720p
+        "https://media.test/d.m3u8",   # 检查失败垫底
+    ]
+
+
+def test_sort_links_prefers_config_source_order_on_equal_quality():
+    links = [
+        {"title": "奥德赛", "source": "源B", "url": "https://media.test/b.m3u8"},
+        {"title": "奥德赛", "source": "源A", "url": "https://media.test/a.m3u8"},
+    ]
+    ordered = sort_links(links, ["奥德赛"], source_order=["源A", "源B"])
+    assert [link["source"] for link in ordered] == ["源A", "源B"]
+
+
+def test_quality_score_ranks_resolution_and_penalizes_cam():
+    assert dc.quality_score("复仇者联盟", "2160p") == 5
+    assert dc.quality_score("复仇者联盟", "1080p") == 4
+    assert dc.quality_score("复仇者联盟", "蓝光") == 4
+    assert dc.quality_score("复仇者联盟", "720p") == 3
+    assert dc.quality_score("复仇者联盟", "高清") == 3
+    assert dc.quality_score("复仇者联盟", "枪版") == -1
+    assert dc.quality_score("复仇者联盟", "TC抢先版") == -1
+    assert dc.quality_score("复仇者联盟", "") == 0
+
+
+def test_is_extra_feature_filters_trailers_and_extras():
+    assert dc.is_extra_feature("预告片")
+    assert dc.is_extra_feature("花絮")
+    assert dc.is_extra_feature("片花")
+    assert dc.is_extra_feature("制作特辑")
+    assert not dc.is_extra_feature("正片")
+    assert not dc.is_extra_feature("HD中字")
+    assert not dc.is_extra_feature("第01集")
+
+
+def test_is_playable_url_rejects_webpages_but_allows_proxy_paths():
+    assert dc.is_playable_url("https://media.test/a.m3u8")
+    assert dc.is_playable_url("https://media.test/play/123")     # 无后缀
+    assert dc.is_playable_url("https://media.test/pan1.php?token=x.m3u8")
+    assert not dc.is_playable_url("https://media.test/play/123.html")
+    assert not dc.is_playable_url("https://media.test/a.HTM")
+    assert not dc.is_playable_url("magnet:?xt=urn:btih:abc")
+
+
+@pytest.mark.asyncio
+async def test_check_link_rejects_html_pages(monkeypatch):
+    """HEAD 200 但 Content-Type 是网页：不能当成可播放直链。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/html; charset=utf-8"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/play/123", {}, 2.0)
+    assert result["ok"] is False
+    assert "网页" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_check_link_rejects_fake_m3u8_html_body(monkeypatch):
+    """后缀像 m3u8、HEAD 也返回 mpegurl，但正文是 HTML → 判为坏链。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200,
+                                  headers={"Content-Type": "application/vnd.apple.mpegurl"})
+        return httpx.Response(200, headers={"Content-Type": "text/html"},
+                              content=b"<html><body>error</body></html>")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/v.m3u8", {}, 2.0)
+    assert result["ok"] is False
+    assert "HLS" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_check_link_accepts_extensionless_video(monkeypatch):
+    """无后缀 CDN 地址只要 Content-Type 是视频就应通过。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(206, headers={"Content-Type": "video/mp4"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/v/abc123", {}, 2.0,
+                                     metadata=False)
+    assert result["ok"] is True
+    assert result["meta"].get("format") == "MP4"
+
+
+def test_finalize_deduplicates_identical_urls():
+    result = {
+        "links": [
+            {"title": "余罪", "url": "https://media.test/a.m3u8",
+             "meta": {"quality": "1080p"}},
+            {"title": "余罪", "url": "https://media.test/a.m3u8",
+             "meta": {"quality": "720p"}},
+            {"title": "余罪", "url": "https://media.test/b.m3u8"},
+        ]
+    }
+    out = PlayUrlService._finalize(result, only_ok=False, keyword="余罪")
+    assert [link["url"] for link in out["links"]] == [
+        "https://media.test/a.m3u8", "https://media.test/b.m3u8"]
 
 
 @pytest.mark.asyncio

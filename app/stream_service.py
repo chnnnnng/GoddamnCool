@@ -11,7 +11,7 @@ from . import config, settings
 from .meta import get_meta_provider
 from .meta.base import VideoMeta
 from .name_parser import parser as name_parser
-from .play_urls.client import format_label, is_title_relevant
+from .play_urls.client import format_label, is_playable_url, is_title_relevant
 from .play_urls.service import PlayUrlService
 
 log = logging.getLogger(__name__)
@@ -222,7 +222,7 @@ class StreamService:
         seen_urls: set[str] = set()
         for link in result.get("links", []):
             url = str(link.get("url") or "")
-            if not url.lower().startswith(("http://", "https://")):
+            if not is_playable_url(url):
                 continue
             if url in seen_urls:  # 多关键词并发时可能出现相同直链
                 continue
