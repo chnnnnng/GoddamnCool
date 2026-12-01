@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{APP_NAME}} · 夸克网盘 × Stremio 影视库</title>
+<title>{{APP_NAME}} · 在线流媒体 × Stremio</title>
 <link rel="stylesheet" href="/static/css/common.css">
 <style>
   /* 首页独立样式：全局渐变背景由 common.css body::before 提供，此处仅布局 */
@@ -46,8 +46,8 @@
 <body>
   <section class="hero">
     <h1 class="logo">{{APP_NAME}}</h1>
-    <p class="tagline">把网盘分享变成你的私人影视库</p>
-    <p class="sub">搜索资源 → 一键转存到夸克网盘 → 在 Stremio 中直接观看，无需下载</p>
+    <p class="tagline">在 Stremio 里直接看在线流媒体</p>
+    <p class="sub">聚合公开直链播放源 → 自动匹配影片与剧集 → 点击即播，无需下载、无需网盘</p>
     <div class="cta">
       <a class="primary" href="/login">开始使用</a>
       <a class="ghost" href="/panel">控制面板</a>
@@ -56,27 +56,27 @@
   <section class="features">
     <div class="card">
       <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-      <h3>全网资源搜索</h3>
-      <p>聚合多个网盘分享站的公开资源，中英文关键词、多网盘类型筛选，实时检测分享存活状态。</p>
-    </div>
-    <div class="card">
-      <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 21h16"/></svg>
-      <h3>一键转存</h3>
-      <p>选定剧集或整包资源，自动解析文件并防重转存到你的夸克网盘，后台任务实时跟踪进度。</p>
+      <h3>自带影视目录</h3>
+      <p>内置热门、高分与年份目录，支持 Stremio 原生搜索；详情页自动中英双语匹配，无需再装 Cinemeta。</p>
     </div>
     <div class="card">
       <svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg>
-      <h3>Stremio 无缝播放</h3>
-      <p>每人专属 Add-on 清单，转存完成后剧集自动出现在 Stremio 里，点击即播、自动匹配。</p>
+      <h3>在线直链播放</h3>
+      <p>从多个公开播放源聚合可直接播放的 http(s) 直链，按清晰度与可达性排序，点击即播。</p>
+    </div>
+    <div class="card">
+      <svg viewBox="0 0 24 24"><path d="M4 7h16v10H4z"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
+      <h3>剧集自动分集</h3>
+      <p>按季集号严格过滤片名与分集信息，避免播错集；长季剧集也能逐集命中。</p>
     </div>
     <div class="card">
       <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4a4.5 4.5 0 010 8.5"/><path d="M18.5 14.6A6 6 0 0121 20"/></svg>
       <h3>多用户与配额</h3>
-      <p>独立网盘绑定、每日配额与用量统计，管理员在线配置运行参数，适合家庭与小团队共享。</p>
+      <p>每人专属 Add-on 地址、每日播放与搜索配额、异常请求自动风控，适合家庭与小团队共享。</p>
     </div>
   </section>
   <footer>
-    本工具仅聚合第三方公开的网盘分享链接，不存储、不转码任何资源文件 ·
+    本工具仅聚合第三方公开的在线播放直链，不存储、不转码任何资源文件 ·
     <a href="/login">登录 / 注册</a>
   </footer>
   <script src="/static/js/common.js"></script>

@@ -9,7 +9,7 @@
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/search"><span class="dot"></span>{{APP_NAME}}</a>
+  <a class="brand" href="/"><span class="dot"></span>{{APP_NAME}}</a>
   <span class="spacer"></span>
   <a class="button sec" href="/panel">控制面板</a>
   <button type="button" class="sec" id="btn-logout">登出</button>
@@ -57,8 +57,8 @@
   <!-- 运行时配置 -->
   <div class="card">
     <h1>运行时配置</h1>
-    <p class="meta">保存后立即生效（含 TMDB API Key 与大语言模型 LLM 配置，普通用户不可见；
-      Add-on 标识/描述/图标在此维护。配置 LLM 后用户搜索页出现「AI 精选」与文件名 AI 解析）。</p>
+    <p class="meta">保存后立即生效（含 TMDB API Key 与 drpys 直链配置，普通用户不可见；
+      Add-on 标识/描述/图标在此维护）。</p>
     <div id="config-rows">加载中…</div>
     <button type="button" id="cfg-save">保存配置</button>
   </div>
@@ -85,21 +85,20 @@
   <!-- 缓存管理 -->
   <div class="card">
     <h1>缓存管理</h1>
-    <p class="meta">所有搜索结果（含 AI 增强版）、AI 精选调用缓存、TMDB 元数据都走 kv_cache 缓存表。
-      搜索/AI 默认 1 天过期，TMDB 元数据 14 天。「清理搜索缓存」会同时清掉普通搜索结果与 AI 精选调用缓存，
-      下次搜索会重新调 AI；TMDB 元数据单独一个按钮。</p>
+    <p class="meta">drpys 直链与 Stremio 目录都走 kv_cache 缓存表（直链默认 24 小时，目录默认 48 小时）。
+      清理后下次请求会重新向 drpys / TMDB 取数据。</p>
     <div id="cache-info" class="meta" style="margin-bottom:10px">加载中…</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button type="button" id="cache-clear-all">清理全部缓存</button>
-      <button type="button" id="cache-clear-search">清理搜索缓存</button>
-      <button type="button" id="cache-clear-tmdb">清理 TMDB 缓存</button>
+      <button type="button" id="cache-clear-drpys">清理直链缓存</button>
+      <button type="button" id="cache-clear-catalog">清理目录缓存</button>
     </div>
   </div>
 
   <!-- API 调用统计 -->
   <div class="card">
     <h1>API 调用统计 <span class="badge" id="stats-total" style="margin-left:10px"></span></h1>
-    <p class="meta">PanSou（网盘搜索）、TMDB（元数据）、LLM（AI 精选与文件名解析）三类 API
+    <p class="meta">drpys（在线直链取链）、TMDB（元数据）两类 API
       自服务启动以来的累计调用数、成功率与耗时分布。每天 0 点自动清理 30 天前的旧记录。</p>
     <div id="stats-summary" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px"></div>
     <details>

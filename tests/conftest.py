@@ -2,9 +2,8 @@
 import os
 
 import pytest
-from cryptography.fernet import Fernet
 
-os.environ.setdefault("SECRET_KEY", Fernet.generate_key().decode())
+os.environ.setdefault("SECRET_KEY", "test-secret-key-0123456789abcdef0123456789")
 os.environ.setdefault("ADMIN_TOKEN", "test-admin-token")
 os.environ.setdefault("DB_PATH", "/tmp/quark_stremio_test.db")
 os.environ.setdefault("BASE_URL", "http://addon.example.test")

@@ -2,8 +2,8 @@
 
 账号侧判定信号（任一命中即按等级处罚，默认 6 小时，可由管理员在线调整）：
 
-1. 高价请求频率：取流（/stream）、Stremio 搜索、网页搜索/解析/转存等
-   会真正打上游的请求，1 分钟内超过上限；
+1. 高价请求频率：取流（/stream）、Stremio 目录搜索等会真正打上游的
+   请求，1 分钟内超过上限；
 2. 全部请求频率：兜底的洪泛保护，1 分钟内所有 /s/ 与 /api/ 请求超过上限；
 3. 多地异常：同一账号在短时间内出现多个不同网络前缀（IPv4 /24、IPv6 /48）；
 4. 高置信度组合：窗口内同时出现多个网络 + 多个客户端标识（UA），
@@ -49,9 +49,6 @@ _uas: dict[str, dict[str, float]] = defaultdict(dict)   # 用户 -> {UA: 最近�
 _login_fail: dict[str, deque] = defaultdict(deque)
 _login_block: dict[str, float] = {}
 
-# 会真正打上游（PanSou/TMDB/网盘/夸克）的网页接口
-_HEAVY_API = ("/api/candidates/", "/api/play-urls/")
-_HEAVY_ME = frozenset({"/api/me/cookie", "/api/me/cookie/check"})
 _MAX_USERS = 20000  # 防御性上限：异常流量下避免内存无限增长
 
 
@@ -101,16 +98,14 @@ def ip_prefix(ip: str) -> str | None:
 
 
 def is_heavy(path: str, query: str = "") -> bool:
-    """高成本请求：取流、搜索（含 Stremio 搜索）、解析/转存、网盘校验。"""
-    if path.startswith("/s/"):
-        if "/stream/" in path:
-            return True
-        if "/catalog/" in path and ("search=" in path or "search=" in query):
-            return True
+    """高成本请求：取流与 Stremio 目录搜索（都会触发上游取链/元数据）。"""
+    if not path.startswith("/s/"):
         return False
-    if path in _HEAVY_ME:
+    if "/stream/" in path:
         return True
-    return path.startswith(_HEAVY_API)
+    if "/catalog/" in path and ("search=" in path or "search=" in query):
+        return True
+    return False
 
 
 def ban_message(user: dict) -> str:

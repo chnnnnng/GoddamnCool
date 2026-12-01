@@ -8,7 +8,6 @@ cd /root/workspace && .venv/bin/python scripts/test_tmdb_latency.py
 """
 import asyncio, statistics, time, os, tempfile, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from cryptography.fernet import Fernet
 from app import db
 from app.meta.tmdb import TMDBMetaProvider
 
@@ -36,7 +35,7 @@ async def main():
     ]
     for kind, iid, kw in SAMPLES:
         f2 = tempfile.NamedTemporaryFile(suffix=".db", delete=False); f2.close()
-        db.init(f2.name, Fernet.generate_key().decode())
+        db.init(f2.name)
         t0 = time.monotonic()
         meta = await p.fetch_meta(iid, kind, f2.name)
         net_ms = (time.monotonic() - t0) * 1000
@@ -66,7 +65,7 @@ async def main():
     all_match = True
     for kind, kw, exp in KWS:
         f2 = tempfile.NamedTemporaryFile(suffix=".db", delete=False); f2.close()
-        db.init(f2.name, Fernet.generate_key().decode())
+        db.init(f2.name)
         t0 = time.monotonic()
         meta, got = await p.fetch_meta_by_keyword(kw, kind, f2.name)
         dur = (time.monotonic() - t0) * 1000

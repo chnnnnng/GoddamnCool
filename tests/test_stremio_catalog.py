@@ -11,7 +11,6 @@ os.environ.setdefault("DB_PATH", "/tmp/quark_stremio_test.db")
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
-from cryptography.fernet import Fernet  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import app.config as config  # noqa: E402
@@ -26,7 +25,7 @@ from app.meta.tmdb import TMDBMetaProvider  # noqa: E402
 client = TestClient(app)
 client.__enter__()
 
-SECRET = Fernet.generate_key().decode()
+SECRET = "test-secret-key-0123456789abcdef0123456789"
 
 
 @pytest.fixture()
@@ -349,6 +348,7 @@ def test_daily_usage_migration_adds_stremio_column(tmp_path):
     c.commit()
     c.close()
     db.init(path, SECRET)
-    assert db.get_search_count(path, "u1", day="2026-01-01") == 5
+    # 旧 search_count/transfer_count 列不再使用；新列自动补齐且不丢旧数据
     assert db.get_stremio_search_count(path, "u1") == 0
+    assert db.get_play_count(path, "u1", day="2026-01-01") == 0
     assert db.incr_stremio_search_count(path, "u1") == 1

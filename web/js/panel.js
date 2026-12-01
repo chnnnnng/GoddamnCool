@@ -1,4 +1,4 @@
-// 控制面板：账户概览、网盘 Cookie / 保存目录管理、Stremio 接入、密码与任务。
+// 控制面板：账户概览、配额、Stremio 接入、密码。
 // 全部动态数据 textContent 渲染（防 XSS）。
 (function () {
   var meData = null;
@@ -11,8 +11,6 @@
 
   // 配额小卡片（仿 admin API 统计卡风格）
   var QUOTA_LABEL = {
-    search:   { label: '搜索', desc: '网盘资源搜索' },
-    transfer: { label: '转存', desc: '保存到我的网盘' },
     play:     { label: '播放', desc: 'Stremio 在线播放' },
     stremio_search: { label: 'Stremio 搜索', desc: '目录搜索' },
   };
@@ -64,30 +62,8 @@
     var box = document.getElementById('quota-summary');
     box.textContent = '';
     var q = meData.quota || {};
-    box.appendChild(_quotaCard('search',   q.search));
-    box.appendChild(_quotaCard('transfer', q.transfer));
-    box.appendChild(_quotaCard('play',     q.play));
+    box.appendChild(_quotaCard('play', q.play));
     box.appendChild(_quotaCard('stremio_search', q.stremio_search));
-  }
-
-  function renderCookie() {
-    var state = document.getElementById('ck-state');
-    state.textContent = '';
-    state.appendChild(meData.cookie_bound
-      ? badge('已绑定', 'ok')
-      : badge('未绑定', 'warn'));
-    // 检测/解绑按钮：仅已绑定时可用（检测按钮实时验证 Cookie 有效性）
-    document.getElementById('ck-unbind').hidden = !meData.cookie_bound;
-    document.getElementById('ck-check').hidden = !meData.cookie_bound;
-  }
-
-  function renderSaveDir() {
-    document.getElementById('sd-input').value = meData.save_dir || '';
-    // 默认目录提示：写出管理员配置的服务器默认目录（空 = 网盘根目录）
-    var d = meData.default_save_dir || '';
-    document.getElementById('sd-default-tip').textContent = d
-      ? '留空表示使用服务器默认目录「' + d + '」（管理员配置）。'
-      : '留空表示直接保存到网盘根目录（服务器未配置默认目录）。';
   }
 
   function renderAddon() {
@@ -98,8 +74,6 @@
     return me().then(function (data) {
       meData = data;
       renderAccount();
-      renderCookie();
-      renderSaveDir();
       renderAddon();
       return data;
     }).catch(function (e) {
@@ -108,61 +82,6 @@
       throw e;
     });
   }
-
-  // ---- 网盘 Cookie ----
-  document.getElementById('form-cookie').addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var cookie = document.getElementById('ck-input').value;
-    if (!cookie.trim()) { showMsg('请粘贴 Cookie 内容', false); return; }
-    api('/api/me/cookie', { method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cookie: cookie }) })
-      .then(function (r) {
-        document.getElementById('ck-input').value = '';
-        showMsg(r.message, true);
-        return loadMe();
-      })
-      .catch(function (e) { showMsg(e.message, false); });
-  });
-
-  document.getElementById('ck-unbind').addEventListener('click', function () {
-    if (!confirm('确定解除夸克网盘 Cookie 绑定？解除后搜索与转存将不可用。')) return;
-    api('/api/me/cookie', { method: 'DELETE' })
-      .then(function (r) { showMsg(r.message, true); return loadMe(); })
-      .catch(function (e) { showMsg(e.message, false); });
-  });
-
-  // 绑定状态检测：实时验证已绑定 Cookie 是否有效（结果同步刷新徽章）
-  document.getElementById('ck-check').addEventListener('click', function () {
-    var btn = document.getElementById('ck-check');
-    btn.disabled = true;
-    api('/api/me/cookie/check', { method: 'POST' })
-      .then(function (r) {
-        showMsg(r.message, r.ok);
-        var state = document.getElementById('ck-state');
-        state.textContent = '';
-        state.appendChild(badge(r.ok ? '已绑定' : '已失效',
-                                r.ok ? 'ok' : 'err'));
-      })
-      .catch(function (e) { showMsg(e.message, false); })
-      .finally(function () { btn.disabled = false; });
-  });
-
-  // ---- 保存目录 ----
-  document.getElementById('sd-save').addEventListener('click', function () {
-    var v = document.getElementById('sd-input').value;
-    api('/api/me/save_dir', { method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ save_dir: v }) })
-      .then(function (r) { showMsg(r.message, true); return loadMe(); })
-      .catch(function (e) { showMsg(e.message, false); });
-  });
-
-  document.getElementById('sd-clear').addEventListener('click', function () {
-    api('/api/me/save_dir', { method: 'DELETE' })
-      .then(function (r) { showMsg(r.message, true); return loadMe(); })
-      .catch(function (e) { showMsg(e.message, false); });
-  });
 
   // ---- Stremio 接入 ----
   // 剪贴板写入：clipboard API 仅在 HTTPS 可用，HTTP 环境回退 execCommand
@@ -218,37 +137,8 @@
       .catch(function (e) { showMsg(e.message, false); });
   });
 
-  // ---- 我的任务 ----
-  function renderTasks(tasks) {
-    var list = document.getElementById('tasklist');
-    list.textContent = '';
-    if (!tasks.length) {
-      var li = el('li');
-      li.appendChild(el('span', 't-title meta', '暂无任务'));
-      list.appendChild(li);
-      return;
-    }
-    tasks.forEach(function (t) {
-      var li = el('li');
-      var a = el('a', 't-title', t.title || t.candidate_title || '外部资源');
-      a.href = '/task/' + t.id;
-      li.appendChild(a);
-      li.appendChild(el('span', 't-time', t.created_at || ''));
-      var s = el('span', 'status s-' + t.status);
-      s.textContent = t.status_text || t.status;
-      li.appendChild(s);
-      list.appendChild(li);
-    });
-  }
-
-  function loadTasks() {
-    api('/api/me/tasks')
-      .then(function (r) { renderTasks(r.tasks || []); })
-      .catch(function (e) { showMsg(e.message, false); });
-  }
-
   // ---- 登出 ----
   document.getElementById('btn-logout').addEventListener('click', logout);
 
-  loadMe().then(loadTasks).catch(function () {});
+  loadMe().catch(function () {});
 })();

@@ -9,9 +9,8 @@
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/search"><span class="dot"></span>{{APP_NAME}}</a>
+  <a class="brand" href="/"><span class="dot"></span>{{APP_NAME}}</a>
   <span class="spacer"></span>
-  <a class="button sec" href="/search">搜索资源</a>
   <a class="button" href="/admin" id="btn-admin" hidden>管理</a>
   <button type="button" class="sec" id="btn-logout">登出</button>
 </header>
@@ -31,7 +30,7 @@
   <div class="card">
     <h1>Stremio 接入</h1>
     <p class="meta">在 Stremio → Add-ons → Community Plugins → URL 中粘贴以下地址安装，
-      播放与转存均使用你上面绑定的网盘。</p>
+      安装后即可浏览目录并在线播放。</p>
     <div class="row">
       <input id="addon-url" readonly>
       <button type="button" id="addon-copy">复制</button>
@@ -40,34 +39,11 @@
     <p class="meta">重置地址会使旧 Add-on 立即失效（分享给他人后想收回时使用）。</p>
   </div>
 
-  <!-- 夸克网盘凭证 -->
+  <!-- 使用说明 -->
   <div class="card">
-    <h1>夸克网盘凭证</h1>
-    <p class="meta">绑定你自己的夸克网盘 Cookie：搜索、解析分享内容与转存全部使用
-      你本人的网盘账号，与他人互不可见。获取方式：浏览器登录 pan.quark.cn →
-      F12 → 应用(Application) → Cookie → 复制整串（须包含 <code>__puus</code>）。</p>
-    <dl class="kv">
-      <dt>绑定状态</dt><dd id="ck-state"><span class="badge">检测中…</span></dd>
-    </dl>
-    <form id="form-cookie">
-      <label for="ck-input">Cookie 内容（含 __puus 的完整字符串）</label>
-      <textarea id="ck-input" placeholder="kps=…; sign=…; __puus=…"></textarea>
-      <button type="submit">保存绑定</button>
-      <button type="button" class="sec" id="ck-check" hidden>检测状态</button>
-      <button type="button" class="sec" id="ck-unbind" hidden>解除绑定</button>
-    </form>
-  </div>
-
-  <!-- 保存目录 -->
-  <div class="card">
-    <h1>转存保存目录</h1>
-    <p class="meta">转存的文件将保存到你网盘根目录下此文件夹（不存在会自动创建）。
-      <span id="sd-default-tip">留空表示使用服务器默认目录。</span></p>
-    <div class="row">
-      <input id="sd-input" maxlength="64" placeholder="例如：影视资源">
-      <button type="button" id="sd-save">保存</button>
-      <button type="button" class="sec" id="sd-clear">恢复默认</button>
-    </div>
+    <h1>使用说明</h1>
+    <p class="meta">本服务是纯在线流媒体插件：播放源来自公开直链聚合，不绑定任何网盘账号，
+      也不提供搜索转存。若某个影片暂无可用直链，可稍后重试或换用其它 Add-on。</p>
   </div>
 
   <!-- 修改密码 -->
@@ -80,13 +56,6 @@
       <input id="pw-new" type="password" autocomplete="new-password" minlength="8" required>
       <button type="submit">修改密码</button>
     </form>
-  </div>
-
-  <!-- 我的任务 -->
-  <div class="card">
-    <h1>我的转存任务</h1>
-    <p class="meta">最近 50 条，点击查看任务详情。</p>
-    <ul class="tasklist" id="tasklist"><li><span class="t-title meta">加载中…</span></li></ul>
   </div>
 
   <p id="msg" class="msg"></p>

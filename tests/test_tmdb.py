@@ -4,7 +4,6 @@ import time
 
 import httpx
 import pytest
-from cryptography.fernet import Fernet
 
 from app import config, db
 from app.meta.tmdb import TMDBMetaProvider
@@ -75,7 +74,7 @@ def make_transport(calls, hosts=None, block_domain=False, dead_ips=(),
 def meta_env(monkeypatch, tmp_path):
     """隔离：临时库 + 假 key + 复位访问主机缓存。"""
     path = str(tmp_path / "meta.db")
-    db.init(path, Fernet.generate_key().decode())
+    db.init(path)
     monkeypatch.setattr(config, "TMDB_API_KEY", "test-key")
     monkeypatch.setattr(provider, "_host", "")
     monkeypatch.setattr(provider, "_host_ts", 0.0)

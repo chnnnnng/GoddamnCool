@@ -5,11 +5,9 @@ from urllib.parse import unquote
 
 import httpx
 import pytest
-from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 import app.config as config
-import app.play_url_routes as pr
 import app.stremio_routes as sr
 import app.stream_service as ss
 from app import db, settings
@@ -74,7 +72,7 @@ def test_parse_play_items_and_direct_filter():
 @pytest.fixture()
 def service_env(tmp_path, monkeypatch):
     path = str(tmp_path / "play.db")
-    db.init(path, Fernet.generate_key().decode())
+    db.init(path)
     monkeypatch.setattr(config, "DB_PATH", path)
     monkeypatch.setattr(settings, "_cache", {
         "DRPYS_ENABLED": True, "DRPYS_API_PWD": "secret",
@@ -584,72 +582,6 @@ async def test_check_link_strips_emby_api_key_on_403(monkeypatch):
     assert any("api_key" not in url for url in urls)
 
 
-# ---------- API ----------
-
-SECRET = Fernet.generate_key().decode()
-
-
-@pytest.fixture()
-def api_db(tmp_path, monkeypatch):
-    path = str(tmp_path / "api.db")
-    db.init(path, SECRET)
-    monkeypatch.setattr(config, "DB_PATH", path)
-    from app.auth import hash_password, new_session_token, new_stream_token
-    if not db.get_user_by_email(path, "admin@test.io"):
-        db.create_user(path, "admin@test.io", hash_password("password123"),
-                       "admin", "pro", new_stream_token())
-    token = new_session_token()
-    db.create_session(path, token,
-                      db.get_user_by_email(path, "admin@test.io")["id"], 30 * 86400)
-    return {"X-Session-Token": token}
-
-
-def test_play_url_api_requires_login():
-    assert client.post("/api/play-urls/search", json={"kw": "庆余年"}).status_code == 401
-
-
-def test_play_url_api_not_configured(api_db, monkeypatch):
-    class DisabledService:
-        def configured(self):
-            return False
-
-    monkeypatch.setattr(pr, "service", DisabledService())
-    r = client.post("/api/play-urls/search", json={"kw": "庆余年"}, headers=api_db)
-    assert r.status_code == 503
-    assert "未配置" in r.json()["detail"]
-
-
-def test_play_url_api_ok(api_db, monkeypatch):
-    class FakeService:
-        def __init__(self):
-            self.calls = []
-
-        async def search_many(self, keywords, **kwargs):
-            self.calls.append({"keywords": keywords, "kwargs": kwargs})
-            return {"keyword": keywords[0], "sources": ["源A"],
-                    "links": [{"url": "https://media.test/1.mp4", "source": "源A",
-                               "headers": {}, "check": None}],
-                    "errors": [], "checked_sources": 0}
-
-        def configured(self):
-            return True
-
-    fake = FakeService()
-    monkeypatch.setattr(pr, "service", fake)
-    r = client.post("/api/play-urls/search", json={
-        "kw": "庆余年", "limit": 2, "source_item_limit": 6}, headers=api_db)
-    assert r.status_code == 200
-    data = r.json()
-    assert data["links"][0]["url"] == "https://media.test/1.mp4"
-    assert data["enabled"] is True
-    assert fake.calls[0]["keywords"] == ["庆余年"]
-    assert fake.calls[0]["kwargs"]["limit"] == 2
-    assert fake.calls[0]["kwargs"]["source_item_limit"] == 6
-    bad = client.post("/api/play-urls/search", json={"kw": "庆余年", "limit": 0},
-                      headers=api_db)
-    assert bad.status_code == 400
-
-
 # ---------- Stremio 兜底 ----------
 
 class _FakePlayUrlService:
@@ -681,12 +613,11 @@ async def test_stremio_fallback_filters_episode(service_env, monkeypatch):
                       "name_zh": "庆余年", "name_en": "Joy of Life",
                       "type": "series"})
     svc = ss.StreamService(db_path=service_env)
-    streams, reason = await svc._with_drpys([], meta, "series", 1, 1, "网盘未命中")
+    streams = await svc._drpys_streams(meta, "series", 1, 1)
     assert len(streams) == 1
     assert streams[0]["url"] == "https://media.test/1.mp4"
     assert streams[0]["behaviorHints"]["proxyHeaders"]["request"] == {
         "Referer": "https://drpys.test"}
-    assert "drpys" in reason
 
 
 @pytest.mark.asyncio
@@ -808,7 +739,7 @@ async def test_stremio_fallback_off_without_password(service_env, monkeypatch):
 
 
 def _stremio_user(path, monkeypatch):
-    """建一个未绑定网盘 Cookie 的 Pro 用户，并把路由 service 指向测试库。"""
+    """建一个 Pro 用户，并把路由 service 指向测试库。"""
     from app.auth import hash_password, new_stream_token
 
     user = db.create_user(path, "nocookie@test.io", hash_password("password123"),
@@ -819,8 +750,8 @@ def _stremio_user(path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_streams_without_cookie_still_returns_drpys(service_env, monkeypatch):
-    """未绑定网盘 Cookie：跳过网盘 Provider，但仍查 drpys 并返回直链。"""
+async def test_get_streams_returns_drpys(service_env, monkeypatch):
+    """纯在线模式：get_streams 只查 drpys，不涉及任何网盘逻辑。"""
     monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
         "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
         "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 2}))
@@ -835,21 +766,15 @@ async def test_get_streams_without_cookie_still_returns_drpys(service_env, monke
     monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
 
     svc = ss.StreamService(db_path=service_env)
-
-    def no_provider(*args, **kwargs):
-        raise AssertionError("无 Cookie 不应创建网盘 Provider")
-
-    monkeypatch.setattr(svc, "create_provider", no_provider)
-    streams, reason = await svc.get_streams("movie", "tt0000001", cookie="")
+    streams, reason = await svc.get_streams("movie", "tt0000001")
     assert [s["url"] for s in streams] == ["https://media.test/1.mp4"]
-    assert "drpys" in reason
+    assert "在线直链" in reason
     assert _FakePlayUrlService.last_kwargs["playable_only"] is True
 
 
 @pytest.mark.asyncio
-async def test_get_streams_without_cookie_skips_meta_when_drpys_off(
-        service_env, monkeypatch):
-    """无 Cookie 且 drpys 不可用时，连 TMDB 也不请求（零外部请求）。"""
+async def test_get_streams_skips_meta_when_drpys_off(service_env, monkeypatch):
+    """drpys 不可用时，连 TMDB 也不请求（零外部请求）。"""
     monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
         "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True, "DRPYS_API_PWD": ""}))
 
@@ -858,19 +783,17 @@ async def test_get_streams_without_cookie_skips_meta_when_drpys_off(
 
     monkeypatch.setattr(ss, "fetch_meta", fail_meta)
     svc = ss.StreamService(db_path=service_env)
-
-    def no_provider(*args, **kwargs):
-        raise AssertionError("无 Cookie 不应创建网盘 Provider")
-
-    monkeypatch.setattr(svc, "create_provider", no_provider)
-    streams, reason = await svc.get_streams("movie", "tt0000001", cookie="")
+    streams, reason = await svc.get_streams("movie", "tt0000001")
     assert streams == []
-    assert "未绑定网盘 Cookie" in reason
+    assert "未配置" in reason
 
 
-def test_stremio_route_no_cookie_returns_drpys_then_guide(service_env, monkeypatch):
-    """Stremio 端点：无 Cookie 返回 drpys 直链，绑定引导只附在后面。"""
+def test_stremio_route_returns_drpys(service_env, monkeypatch):
+    """Stremio 端点：直接返回 drpys 直链，不附加任何网盘引导流。"""
     user = _stremio_user(service_env, monkeypatch)
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret"}))
 
     async def fake_fetch_meta(*args, **kwargs):
         return VideoMeta({"imdb_id": "tt0000001", "name": "庆余年",
@@ -883,15 +806,12 @@ def test_stremio_route_no_cookie_returns_drpys_then_guide(service_env, monkeypat
 
     r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0000001.json")
     streams = r.json()["streams"]
-    assert [s["url"] for s in streams if "url" in s] == ["https://media.test/1.mp4"]
-    assert any(s.get("externalUrl", "").endswith("/panel") for s in streams)
-    assert streams[-1]["externalUrl"].endswith("/panel")
-    assert "drpys" in r.headers["X-Addon-Status"]
+    assert [s["url"] for s in streams] == ["https://media.test/1.mp4"]
+    assert "在线直链" in unquote(r.headers["X-Addon-Status"])
 
 
-def test_stremio_route_no_cookie_drpys_empty_reports_accurate_status(
-        service_env, monkeypatch):
-    """drpys 已开启但没找到可播放直链：状态不得暗示“必须绑定 Cookie”。"""
+def test_stremio_route_drpys_empty_reports_status(service_env, monkeypatch):
+    """drpys 已开启但没找到可播放直链：返回空列表与准确状态。"""
     user = _stremio_user(service_env, monkeypatch)
     monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
         "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
@@ -905,16 +825,12 @@ def test_stremio_route_no_cookie_drpys_empty_reports_accurate_status(
     monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService([]))
     r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0000001.json")
     status = unquote(r.headers["X-Addon-Status"])
-    assert "未找到可播放的 drpys 直链" in status
-    assert "请在控制面板绑定" not in status
-    streams = r.json()["streams"]
-    assert len(streams) == 1
-    assert streams[0]["externalUrl"].endswith("/panel")
+    assert "未找到" in status
+    assert r.json()["streams"] == []
 
 
-def test_stremio_route_no_cookie_without_drpys_shows_guide_only(
-        service_env, monkeypatch):
-    """drpys 关闭且无 Cookie：保持原有绑定引导，不触发 TMDB。"""
+def test_stremio_route_without_drpys_returns_empty(service_env, monkeypatch):
+    """drpys 关闭：返回空列表，不触发 TMDB，也不伪造引导流。"""
     user = _stremio_user(service_env, monkeypatch)
     monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
         "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True, "DRPYS_API_PWD": ""}))
@@ -924,9 +840,7 @@ def test_stremio_route_no_cookie_without_drpys_shows_guide_only(
 
     monkeypatch.setattr(ss, "fetch_meta", fail_meta)
     r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0000001.json")
-    streams = r.json()["streams"]
-    assert len(streams) == 1
-    assert streams[0]["externalUrl"].endswith("/panel")
+    assert r.json()["streams"] == []
 
 
 class _SlowPlayUrlService:
@@ -1018,25 +932,6 @@ async def test_stremio_payload_avoids_serde_duplicate_fields(service_env, monkey
     assert streams
     for stream in streams:
         assert not ("title" in stream and "description" in stream), stream
-
-    # 未绑定网盘引导流
-    guide = sr._binding_guide()
-    assert guide and not ("title" in guide[0] and "description" in guide[0])
-    # 网盘未命中引导流
-    svc = ss.StreamService(db_path=service_env)
-    for stream in svc._with_guidance("movie", "tt0000001", "原因"):
-        assert not ("title" in stream and "description" in stream), stream
-
-    # 网盘直链流
-    class _Res:
-        filename = "测试.2024.1080p.mkv"
-        source_name = "夸克"
-        video_size = 1
-        headers = {"Cookie": "x"}
-        url = "https://cdn.test/a.mkv"
-
-    direct = svc._to_stream(_Res(), "原因")
-    assert not ("title" in direct and "description" in direct), direct
 
     # meta.videos：只发 title，不能同时发 name
     from app.meta.stremio import _video

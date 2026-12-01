@@ -1,7 +1,7 @@
-/* 管理页共用基础样式（深色背景 + 绿色主题）：search / setup / task 三页通用。
+/* 管理页共用基础样式（深色背景 + 绿色主题）：landing / login / panel / admin 通用。
    适配桌面端 / 移动端 / TV 端：
    - 触摸目标最小 44px（移动端手指操作）；
-   - :focus 高亮描边（TV 遥控器空间导航，配合 js/spatial-nav.js）；
+   - :focus 高亮描边（TV 遥控器焦点）；
    - 大屏基准字号放大（TV 1080p 十 feet 体验）。 */
 :root {
   --bg: #0b120d;           /* 页面背景：深墨绿黑 */
@@ -124,32 +124,16 @@ form button[type="submit"] { margin-top: 14px; }
   border-radius: 50%; animation: toast-spin .8s linear infinite;
 }
 @keyframes toast-spin { to { transform: rotate(360deg); } }
-/* 任务页进行中状态徽章：等待执行/正在提交转存带 spinner */
-.status.s-PENDING::before, .status.s-SUBMITTING::before {
-  content: ''; display: inline-block; width: 12px; height: 12px;
-  border: 2px solid currentColor; border-top-color: transparent;
-  border-radius: 50%; margin-right: 7px; vertical-align: -1px;
-  animation: toast-spin .8s linear infinite;
-}
-/* 状态/角色徽章（panel/task/admin/search 各页共用） */
+/* 状态/角色徽章（panel/admin 共用） */
 .badge { display: inline-block; padding: 3px 10px; border-radius: 2px;
          font-size: .8rem; font-weight: 600; margin-left: 6px;
          background: var(--dim-bg); color: var(--dim-fg); vertical-align: 2px; }
 .badge.ok { background: var(--ok-bg); color: var(--ok-fg); }
 .badge.warn { background: var(--warn-bg); color: var(--warn-fg); }
-/* "网盘中已存在"绿勾徽章（任务页/搜索弹窗共用） */
-.badge.tick { background: rgba(52, 216, 115, .12); color: var(--accent); }
 .badge.err { background: var(--err-bg); color: var(--err-fg); }
 
 #toast.ok { border-color: var(--ok-fg); background: var(--ok-bg); color: var(--ok-fg); }
 #toast.err { border-color: var(--err-fg); background: var(--err-bg); color: var(--err-fg); }
-
-/* 任务状态徽章 */
-.status { display: inline-block; padding: 6px 16px; border-radius: 2px;
-          font-weight: 600; font-size: .95rem; }
-.s-PENDING, .s-SUBMITTING, .s-PROCESSING { background: var(--warn-bg); color: var(--warn-fg); }
-.s-COMPLETED { background: var(--ok-bg); color: var(--ok-fg); }
-.s-FAILED, .s-EXPIRED { background: var(--err-bg); color: var(--err-fg); }
 
 dl { display: grid; grid-template-columns: 96px 1fr; row-gap: 8px;
      font-size: .9rem; margin: 14px 0 0; }

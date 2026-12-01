@@ -1,6 +1,6 @@
 """乱七八糟影视资源文件名解析器（MessyNameParser）。
 
-针对网盘分享中千奇百怪的命名（样本库 tests/data/messy_filenames.txt，
+针对影视资源中千奇百怪的命名（样本库 tests/data/messy_filenames.txt，
 1039 个真实文件名），尽量正确提取结构化信息，并输出规范文件名。
 
 覆盖的命名模式（按样本归纳）：

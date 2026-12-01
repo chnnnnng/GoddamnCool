@@ -1,9 +1,9 @@
 // 管理后台：用户管理（建号/级别/禁用/重置密码/删除）与运行时配置。
-// 非管理员访问自动跳回搜索页；全部动态数据 textContent 渲染（防 XSS）。
+// 非管理员访问自动跳回控制面板；全部动态数据 textContent 渲染（防 XSS）。
 (function () {
   // 权限门卫：非管理员直接离开
   me().then(function (data) {
-    if (data.role !== 'admin') location.href = '/search';
+    if (data.role !== 'admin') location.href = '/panel';
   }).catch(function () {});
 
   document.getElementById('btn-logout').addEventListener('click', logout);
@@ -86,12 +86,8 @@
       kvRow('窗口内违规', String(u.strike_count || 0) + ' 次');
       kvRow('累计触发', String(u.ban_count || 0) + ' 次');
     }
-    kvRow('网盘', u.cookie_bound ? '夸克网盘 - 已绑定' : '未绑定');
-    kvRow('今日搜索', String(u.quota_used));
-    kvRow('今日转存', String(u.transfer_used));
+    kvRow('今日播放', String(u.play_used));
     kvRow('今日 Stremio 搜索', String(u.stremio_search_used));
-    kvRow('任务数', String(u.task_count));
-    kvRow('保存目录', u.save_dir || '（默认）');
     kvRow('注册时间', u.created_at || '');
 
     var ops = document.getElementById('um-ops');
@@ -116,7 +112,7 @@
       return act(u.id, { password: pw }, '密码已重置');
     }));
     ops.appendChild(opBtn('删除', function () {
-      if (!confirm('确定删除用户 ' + u.email + '？其会话与网盘绑定将被清除，任务记录保留。')) return;
+      if (!confirm('确定删除用户 ' + u.email + '？其会话与用量记录将被清除。')) return;
       api('/api/admin/users/' + u.id, { method: 'DELETE' })
         .then(function () { showMsg('已删除', true); loadUsers(); })
         .catch(function (e) { showMsg(e.message, false); });
@@ -248,22 +244,21 @@
   }
 
   document.getElementById('cache-clear-all').addEventListener('click', function () {
-    if (!confirm('确定清理**所有**缓存？\n（搜索结果、AI 精选、TMDB 元数据全部清空）')) return;
+    if (!confirm('确定清理**所有**缓存？\n（直链与目录缓存全部清空）')) return;
     clearCache(null, '全部缓存');
   });
-  document.getElementById('cache-clear-search').addEventListener('click', function () {
-    clearCache('search', '搜索缓存');
+  document.getElementById('cache-clear-drpys').addEventListener('click', function () {
+    clearCache('drpys', '直链缓存');
   });
-  document.getElementById('cache-clear-tmdb').addEventListener('click', function () {
-    clearCache('tmdb', 'TMDB 缓存');
+  document.getElementById('cache-clear-catalog').addEventListener('click', function () {
+    clearCache('catalog', '目录缓存');
   });
 
   // ---- API 调用统计 ----
 
   var KIND_LABEL = {
-    pansou: { label: 'PanSou', desc: '网盘搜索' },
-    tmdb:   { label: 'TMDB',   desc: '元数据查询' },
-    llm:    { label: 'LLM',    desc: 'AI 精选 + 文件名解析' },
+    drpys: { label: 'drpys', desc: '在线直链取链' },
+    tmdb:  { label: 'TMDB',  desc: '元数据查询' },
   };
 
   function renderStats(data) {
@@ -274,7 +269,7 @@
     document.getElementById('stats-total').textContent =
       '累计 ' + (data.total || 0) + ' 次';
 
-    var kinds = ['pansou', 'tmdb', 'llm'];
+    var kinds = ['drpys', 'tmdb'];
     kinds.forEach(function (k) {
       var s = (data.summary || {})[k] || { total: 0, ok: 0, fail: 0, avg_ms: 0, max_ms: 0 };
       var rate = s.total ? Math.round((s.ok / s.total) * 100) : 0;
@@ -391,6 +386,7 @@
     rate: '请求过频',
     heavy: '取流/搜索过频',
     ip: '多地网络',
+    combo: '疑似账号共享',
   };
 
   function loadAbuse() {

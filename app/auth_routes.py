@@ -103,21 +103,9 @@ async def logout(request: Request):
 
 
 def _quota_payload(user: dict) -> dict:
-    """三级配额回显（搜索/转存/Stremio 在线播放）：今日用量 + 限额/不限 + 历史累计。"""
+    """配额回显（Stremio 在线播放 + 目录搜索）：今日用量 + 限额/不限 + 历史累计。"""
     unlimited = user["role"] == "admin" or user["tier"] == "pro"
     return {
-        "search": {
-            "used": db.get_search_count(config.DB_PATH, user["id"]),
-            "limit": settings.get("LITE_DAILY_SEARCH_LIMIT"),
-            "unlimited": unlimited,
-            "total": db.get_search_total(config.DB_PATH, user["id"]),
-        },
-        "transfer": {
-            "used": db.get_transfer_count(config.DB_PATH, user["id"]),
-            "limit": settings.get("LITE_DAILY_TRANSFER_LIMIT"),
-            "unlimited": unlimited,
-            "total": db.get_transfer_total(config.DB_PATH, user["id"]),
-        },
         "play": {
             "used": db.get_play_count(config.DB_PATH, user["id"]),
             "limit": settings.get("LITE_DAILY_STREAMING_LIMIT"),
@@ -138,14 +126,9 @@ async def me(request: Request):
     user, err = require_user(request)
     if err:
         return err
-    cookie_bound = db.load_user_cookie(config.DB_PATH, user["id"]) is not None
     return {
         "email": user["email"], "role": user["role"], "tier": user["tier"],
         "created_at": user["created_at"],
-        "save_dir": user.get("save_dir") or "",
-        # 服务器默认保存目录（管理员在 /admin 配置；空表示网盘根目录）
-        "default_save_dir": settings.get("TRANSFER_DIR") or "",
-        "cookie_bound": cookie_bound,
         "quota": _quota_payload(user),
         "addon_url": f"{config.BASE_URL}/s/{user['stream_token']}/manifest.json",
     }

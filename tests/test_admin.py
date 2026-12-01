@@ -6,7 +6,6 @@ os.environ.setdefault("ADMIN_TOKEN", "test-admin-token")
 os.environ.setdefault("DB_PATH", "/tmp/quark_stremio_test.db")
 
 import pytest  # noqa: E402
-from cryptography.fernet import Fernet  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import app.config as config  # noqa: E402
@@ -14,7 +13,7 @@ from app import db, settings  # noqa: E402
 from app.main import app  # noqa: E402
 
 client = TestClient(app)
-SECRET = Fernet.generate_key().decode()
+SECRET = "test-secret-key-0123456789abcdef0123456789"
 INVITE = "test-admin-token"
 
 
@@ -75,7 +74,8 @@ def test_create_modify_delete_user(admin):
     # 列表
     users = client.get("/api/admin/users", headers=auth).json()["users"]
     u = next(x for x in users if x["id"] == uid)
-    assert u["tier"] == "pro" and u["task_count"] == 0 and u["quota_used"] == 0
+    assert u["tier"] == "pro" and u["play_used"] == 0
+    assert u["stremio_search_used"] == 0
     # 改级别 + 重置密码
     assert client.post(f"/api/admin/users/{uid}", headers=auth,
                        json={"tier": "lite"}).status_code == 200
@@ -121,31 +121,31 @@ def test_config_get_and_set(admin):
     auth = H(admin["token"])
     data = client.get("/api/admin/config", headers=auth).json()["config"]
     keys = {c["key"] for c in data}
-    assert "LITE_DAILY_SEARCH_LIMIT" in keys and "APP_NAME" in keys
-    meta = next(c for c in data if c["key"] == "LITE_DAILY_SEARCH_LIMIT")
+    assert "LITE_DAILY_STREAMING_LIMIT" in keys and "APP_NAME" in keys
+    meta = next(c for c in data if c["key"] == "LITE_DAILY_STREAMING_LIMIT")
     assert meta["meta"] and meta["value"] == 50
     keys_meta = {c["key"]: c["meta"] for c in data}
     assert keys_meta["TMDB_API_KEY"]  # TMDB key 由管理员在此填写
-    assert keys_meta["LITE_DAILY_TRANSFER_LIMIT"]
+    assert keys_meta["LITE_DAILY_STREMIO_SEARCH_LIMIT"]
     # 修改后 settings.get 立即生效
     r = client.post("/api/admin/config", headers=auth,
-                    json={"LITE_DAILY_SEARCH_LIMIT": 7, "APP_NAME": "改名测试",
-                          "LITE_DAILY_TRANSFER_LIMIT": 5,
+                    json={"LITE_DAILY_STREAMING_LIMIT": 7, "APP_NAME": "改名测试",
+                          "LITE_DAILY_STREMIO_SEARCH_LIMIT": 5,
                           "TMDB_API_KEY": "a" * 32})
     assert r.status_code == 200
-    assert settings.get("LITE_DAILY_SEARCH_LIMIT") == 7
+    assert settings.get("LITE_DAILY_STREAMING_LIMIT") == 7
     assert settings.get("APP_NAME") == "改名测试"
-    assert settings.get("LITE_DAILY_TRANSFER_LIMIT") == 5
+    assert settings.get("LITE_DAILY_STREMIO_SEARCH_LIMIT") == 5
     assert settings.get("TMDB_API_KEY") == "a" * 32
     # 持久化到 DB
-    assert db.get_setting(config.DB_PATH, "LITE_DAILY_SEARCH_LIMIT") == 7
+    assert db.get_setting(config.DB_PATH, "LITE_DAILY_STREAMING_LIMIT") == 7
     # 非法键 / 非法值
     assert client.post("/api/admin/config", headers=auth,
                        json={"HACK_KEY": 1}).status_code == 400
     assert client.post("/api/admin/config", headers=auth,
-                       json={"LITE_DAILY_SEARCH_LIMIT": -1}).status_code == 400
+                       json={"LITE_DAILY_STREAMING_LIMIT": -1}).status_code == 400
     assert client.post("/api/admin/config", headers=auth,
-                       json={"LITE_DAILY_SEARCH_LIMIT": "abc"}).status_code == 400
-
-
-# ---------- 名称解析问题名单（已移除 admin 面板入口，但 db helper 保留供内部调用） ----------
+                       json={"LITE_DAILY_STREAMING_LIMIT": "abc"}).status_code == 400
+    # 已移除的网盘/转存配置不能再写入
+    assert client.post("/api/admin/config", headers=auth,
+                       json={"LITE_DAILY_SEARCH_LIMIT": 1}).status_code == 400

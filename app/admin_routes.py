@@ -7,14 +7,23 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from . import config, db, settings
-from . import llm
 from .db import prune_api_calls  # noqa: F401  (供 admin 端点调用)
 from .auth import hash_password, new_stream_token, require_admin
 
 router = APIRouter()
-# 回显打码 / 提交时视为“未修改”的密钥类配置
-_MASKED_SECRET_KEYS = ("LLM_API_KEY", "PANSOU_PASSWORD",
-                       "DRPYS_API_PWD", "DRPYS_ADMIN_PASS")
+# API 密码回显打码标记（含此标记的提交视为“未修改”）
+_MASK_MARK = "••••"
+_MASKED_SECRET_KEYS = ("DRPYS_API_PWD", "DRPYS_ADMIN_PASS")
+# kv_cache 可清理的前缀
+_CACHE_PREFIXES = {"drpys": "drpys:", "catalog": "gdc:catalog:"}
+
+
+def _masked(value: str) -> str:
+    return f"{_MASK_MARK}{value[-4:]}" if value else ""
+
+
+def _is_masked(value: str) -> bool:
+    return _MASK_MARK in (value or "")
 
 
 @router.get("/api/admin/users")
@@ -22,7 +31,6 @@ async def list_users(request: Request):
     _, err = require_admin(request)
     if err:
         return err
-    counts = db.count_tasks_grouped(config.DB_PATH)
     users = []
     for u in db.list_users(config.DB_PATH):
         users.append({
@@ -34,12 +42,8 @@ async def list_users(request: Request):
             "ban_level": int(u.get("ban_level") or 0),
             "strike_count": int(u.get("strike_count") or 0),
             "created_at": u["created_at"], "stream_token": u["stream_token"],
-            "save_dir": u.get("save_dir") or "",
-            "quota_used": db.get_search_count(config.DB_PATH, u["id"]),
-            "transfer_used": db.get_transfer_count(config.DB_PATH, u["id"]),
+            "play_used": db.get_play_count(config.DB_PATH, u["id"]),
             "stremio_search_used": db.get_stremio_search_count(config.DB_PATH, u["id"]),
-            "task_count": counts.get(u["id"], 0),
-            "cookie_bound": db.load_user_cookie(config.DB_PATH, u["id"]) is not None,
         })
     return {"users": users}
 
@@ -137,11 +141,8 @@ async def get_config(request: Request):
     items = []
     for key in settings.EDITABLE:
         value = settings.get(key)
-        if key == "LLM_API_KEY":  # API Key 回显打码，不回传明文
-            value = llm.masked_key(value)
-        elif key in ("PANSOU_PASSWORD", "DRPYS_API_PWD", "DRPYS_ADMIN_PASS") and value:
-            # 密码回显打码，不暴露任何字符
-            value = "••••"
+        if key in _MASKED_SECRET_KEYS and value:
+            value = _masked(value)  # API 密码回显打码，不暴露任何字符
         items.append({"key": key, "value": value,
                       "meta": settings.SETTINGS_META.get(key, "")})
     return {"config": items}
@@ -158,9 +159,9 @@ async def set_config(request: Request):
         return JSONResponse({"detail": "请求体必须是 JSON"}, status_code=400)
     if not isinstance(body, dict):
         return JSONResponse({"detail": "请求体必须是 JSON 对象"}, status_code=400)
-    # 打码占位值（管理页原样提交）视为"未修改"，避免用掩码覆盖真实 Key/密码
+    # 打码占位值（管理页原样提交）视为"未修改"，避免用掩码覆盖真实密码
     body = {k: v for k, v in body.items()
-            if not (k in _MASKED_SECRET_KEYS and llm.is_masked(str(v)))}
+            if not (k in _MASKED_SECRET_KEYS and _is_masked(str(v)))}
     try:
         config_data = settings.set(config.DB_PATH, body)
     except ValueError as e:
@@ -170,7 +171,7 @@ async def set_config(request: Request):
 
 @router.get("/api/admin/api-stats")
 async def get_api_stats(request: Request):
-    """管理员面板：PanSou / TMDB / LLM 三类 API 调用统计。"""
+    """管理员面板：drpys / TMDB 两类外部调用统计。"""
     admin, err = require_admin(request)
     if err:
         return err
@@ -232,7 +233,7 @@ async def get_cache_info(request: Request):
 
 @router.post("/api/admin/cache-clear")
 async def clear_cache(request: Request):
-    """清理缓存。body.prefix 可选（search/llm/tmdb/None 全清）。"""
+    """清理缓存。body.prefix 可选（drpys / catalog / None 全清）。"""
     admin, err = require_admin(request)
     if err:
         return err
@@ -241,13 +242,10 @@ async def clear_cache(request: Request):
         prefix = body.get("prefix") if isinstance(body, dict) else None
     except Exception:
         prefix = None
-    if prefix not in (None, "search", "tmdb"):
-        return JSONResponse({"detail": "prefix 可选值：search / tmdb / 空（全清）"},
+    if prefix not in (None, *_CACHE_PREFIXES):
+        return JSONResponse({"detail": "prefix 可选值：drpys / catalog / 空（全清）"},
                             status_code=400)
-    if prefix == "search":
-        # "清理搜索缓存" = 清所有搜索相关（普通搜索 + AI 搜索链里的 llm 调用缓存）
-        removed = db.clear_cache(config.DB_PATH, prefix="search:")
-        removed += db.clear_cache(config.DB_PATH, prefix="llm:")
-    else:
-        removed = db.clear_cache(config.DB_PATH, prefix=prefix)
+    removed = db.clear_cache(
+        config.DB_PATH,
+        prefix=_CACHE_PREFIXES[prefix] if prefix else None)
     return {"removed": removed, "prefix": prefix or "(全部)"}

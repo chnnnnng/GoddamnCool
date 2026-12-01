@@ -1,6 +1,6 @@
 """Stremio catalog / meta 编排层：调度 provider、缓存、字段转换。
 
-与 stream 链路解耦：只负责"找到片 + 出详情"，不触发 PanSou/drpys 取链。
+与 stream 链路解耦：只负责"找到片 + 出详情"，不触发 drpys 取链。
 所有 catalog 条目都会补上 IMDb ID（tt），保证点进详情后能被现有
 stream/meta 端点直接处理。
 """

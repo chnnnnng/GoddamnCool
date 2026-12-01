@@ -6,7 +6,6 @@ os.environ.setdefault("ADMIN_TOKEN", "test-admin-token")
 os.environ.setdefault("DB_PATH", "/tmp/quark_stremio_test.db")
 
 import pytest  # noqa: E402
-from cryptography.fernet import Fernet  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import app.config as config  # noqa: E402
@@ -14,7 +13,7 @@ from app import db  # noqa: E402
 from app.main import app  # noqa: E402
 
 client = TestClient(app)
-SECRET = Fernet.generate_key().decode()
+SECRET = "test-secret-key-0123456789abcdef0123456789"
 INVITE = "test-admin-token"
 
 
@@ -98,9 +97,9 @@ def test_me_payload_and_logout(tmp_db):
     assert r.status_code == 200
     data = r.json()
     assert data["email"] == "me@test.io"
-    assert data["cookie_bound"] is False
-    assert data["quota"]["search"]["unlimited"] is True  # 首个用户是 admin
-    assert data["quota"]["transfer"]["unlimited"] is True
+    assert "cookie_bound" not in data and "save_dir" not in data
+    assert data["quota"]["play"]["unlimited"] is True  # 首个用户是 admin
+    assert data["quota"]["stremio_search"]["unlimited"] is True
     assert "/s/" in data["addon_url"]
     # 登出后会话失效
     assert client.post("/api/auth/logout", headers=H(token)).status_code == 200

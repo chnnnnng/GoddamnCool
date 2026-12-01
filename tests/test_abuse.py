@@ -123,19 +123,22 @@ def test_heavy_limit_only_counts_expensive_requests(env, monkeypatch):
     token = new_session_token()
     db.create_session(env, token, user["id"], 3600)
     headers = {"X-Session-Token": token}
-    # inspect 是高价接口（会打网盘）；空 body 立即 400，不真正打上游
+    # 取流是高价请求（会触发上游取链）；drpys 未配置时快速返回空流
     for _ in range(2):
-        r = client.post("/api/candidates/inspect", json={}, headers=headers)
-        assert r.status_code == 400
+        r = client.get(f"/s/{user['stream_token']}/stream/movie/tt1.json",
+                       headers=headers)
+        assert r.status_code == 200
     # 廉价接口不计入 heavy
-    assert client.get("/api/me/tasks", headers=headers).status_code == 200
-    # 首次超限：一级短冷却，网页 API 返回 429
-    r = client.post("/api/candidates/inspect", json={}, headers=headers)
-    assert r.status_code == 429 and "取流/搜索" in r.json()["detail"]
-    assert r.json()["ban_level"] == 1
-    # 冷却期间普通接口同样被拦截
-    r = client.get("/api/me/tasks", headers=headers)
+    assert client.get("/api/auth/me", headers=headers).status_code == 200
+    # 首次超限：Stremio 端返回合法空流 + 可读限制状态
+    r = client.get(f"/s/{user['stream_token']}/stream/movie/tt1.json",
+                   headers=headers)
+    assert r.status_code == 200 and r.json() == {"streams": []}
+    assert "限制" in unquote(r.headers["X-Addon-Status"])
+    # 网页 API 同账号立即被拦截，并给出触发原因
+    r = client.get("/api/auth/me", headers=headers)
     assert r.status_code == 429
+    assert r.json()["ban_level"] == 1
 
 
 # ---------- 多地 ----------
