@@ -199,9 +199,9 @@ class PlayUrlService:
             sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v9：严格片名/年份/集数过滤，缓存按季、集、年份和达标数量隔离；
-        # 旧缓存里混入了衍生剧或整季链接，必须整体失效。
-        cache_key = (f"drpys:v9:{normalized_keyword}"
+        # v10：严格片名/年份/集数过滤，缓存按季、集、年份和达标数量隔离；
+        # v9 旧缓存里混入了衍生剧、整季链接和 3xx 落地页，必须整体失效。
+        cache_key = (f"drpys:v10:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
                      f"|p{int(playable_only)}|s{season if season is not None else ''}"

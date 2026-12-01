@@ -950,10 +950,28 @@ async def _probe_mp4_tail(client: httpx.AsyncClient, url: str, headers: dict,
         return None
 
 
+async def _follow_redirect(client: httpx.AsyncClient, url: str, resp,
+                           request_headers: dict, timeout: float, started: float,
+                           metadata: bool, depth: int) -> dict:
+    """手动跟随 3xx：校验跳转目标是公网地址后再探测，避免 SSRF 和落地页。"""
+    ms = int((time.monotonic() - started) * 1000)
+    status = resp.status_code
+    if depth >= 2:
+        return {"ok": False, "status": status, "error": "重定向次数过多",
+                "meta": {}, "ms": ms}
+    location = resp.headers.get("location")
+    target = urljoin(url, location) if location else ""
+    if not target or not await _is_public_http_url(target):
+        return {"ok": False, "status": status, "error": "重定向目标不可用",
+                "meta": {}, "ms": ms}
+    return await _probe_url(client, target, request_headers, timeout, started,
+                            metadata=metadata, depth=depth + 1)
+
+
 async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                      timeout: float, started: float,
-                     metadata: bool = True) -> dict:
-    """HEAD → GET 探测，并尽力收集时长/大小/格式；不跟随重定向，4xx 保留真实状态。"""
+                     metadata: bool = True, depth: int = 0) -> dict:
+    """HEAD → GET 探测，并尽力收集时长/大小/格式；重定向手动跟随，4xx 保留真实状态。"""
     last_error, last_status = "未知错误", None
     meta: dict = {}
     head_ok_status = None
@@ -967,6 +985,10 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
             if method == "HEAD":
                 resp = await client.head(url, headers=request_headers, timeout=timeout)
                 status = resp.status_code
+                if 300 <= status < 400:
+                    return await _follow_redirect(
+                        client, url, resp, request_headers, timeout, started,
+                        metadata, depth)
                 if status < 400:
                     content_type = resp.headers.get("content-type")
                     if looks_like_webpage(url, content_type) and not is_playlist:
@@ -994,6 +1016,10 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                 async with client.stream("GET", url, headers=get_headers,
                                          timeout=timeout) as resp:
                     status = resp.status_code
+                    if 300 <= status < 400:
+                        return await _follow_redirect(
+                            client, url, resp, request_headers, timeout, started,
+                            metadata, depth)
                     if status < 400:
                         content_type = resp.headers.get("content-type")
                         if (not is_playlist

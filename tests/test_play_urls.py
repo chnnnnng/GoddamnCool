@@ -671,6 +671,74 @@ async def test_check_link_rejects_fake_m3u8_html_body(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_check_link_follows_redirect_and_rejects_webpage(monkeypatch):
+    """302 落地页（如 APP 引导页）不能因为 3xx 就被当成可播放。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "https://app.test/landing"})
+        return httpx.Response(200, headers={"Content-Type": "text/html"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/start", {}, 2.0)
+    assert result["ok"] is False
+    assert "网页" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_check_link_follows_redirect_to_playlist(monkeypatch):
+    urls = []
+
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        if request.url.path == "/start":
+            return httpx.Response(301, headers={"Location": "/v.m3u8"})
+        if request.method == "HEAD":
+            return httpx.Response(200,
+                                  headers={"Content-Type": "application/vnd.apple.mpegurl"})
+        return httpx.Response(200,
+                              headers={"Content-Type": "application/vnd.apple.mpegurl"},
+                              content=b"#EXTM3U\n#EXTINF:1,\nseg.ts\n#EXT-X-ENDLIST\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/start", {}, 2.0)
+    assert result["ok"] is True
+    assert result["meta"].get("format") == "M3U8"
+    assert any(url.endswith("/v.m3u8") for url in urls)
+
+
+@pytest.mark.asyncio
+async def test_check_link_rejects_redirect_to_private_host(monkeypatch):
+    async def public(url):
+        return "127.0.0.1" not in url
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1/admin"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/start", {}, 2.0)
+    assert result["ok"] is False
+    assert "重定向" in result["error"]
+
+
+@pytest.mark.asyncio
 async def test_check_link_accepts_extensionless_video(monkeypatch):
     """无后缀 CDN 地址只要 Content-Type 是视频就应通过。"""
     async def public(url):
