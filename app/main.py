@@ -55,12 +55,14 @@ async def abuse_guard(request, call_next):
         return await call_next(request)  # 总开关关闭：停止检测，也不再拦截已有封禁
     message = abuse.ban_message(user)
     if message:
-        return abuse.blocked_response(path, message, abuse.ban_until(user))
+        return abuse.blocked_response(path, message, abuse.ban_until(user),
+                                      abuse.ban_level(user))
     trigger = abuse.record(user, request)
     if trigger:
-        message, until = abuse.apply_ban(user, trigger, abuse.client_ip(request))
+        message, until, level = abuse.apply_ban(
+            user, trigger, abuse.client_ip(request))
         if message:
-            return abuse.blocked_response(path, message, until)
+            return abuse.blocked_response(path, message, until, level)
     return await call_next(request)
 
 

@@ -31,6 +31,8 @@ async def list_users(request: Request):
             "banned_until": float(u.get("banned_until") or 0),
             "ban_reason": u.get("ban_reason") or "",
             "ban_count": int(u.get("ban_count") or 0),
+            "ban_level": int(u.get("ban_level") or 0),
+            "strike_count": int(u.get("strike_count") or 0),
             "created_at": u["created_at"], "stream_token": u["stream_token"],
             "save_dir": u.get("save_dir") or "",
             "quota_used": db.get_search_count(config.DB_PATH, u["id"]),

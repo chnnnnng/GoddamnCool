@@ -29,7 +29,15 @@
 
   function banText(u) {
     if (!u.banned_until || u.banned_until * 1000 <= Date.now()) return '';
-    return '封禁至 ' + new Date(u.banned_until * 1000).toLocaleString();
+    return (u.ban_level === 1 ? '限制至 ' : '封禁至 ')
+      + new Date(u.banned_until * 1000).toLocaleString();
+  }
+
+  function banLevelText(level) {
+    if (level === 1) return '一级 · 短冷却';
+    if (level === 2) return '二级 · 封禁';
+    if (level === 3) return '三级 · 累犯重罚';
+    return '';
   }
 
   function renderUsers(users) {
@@ -73,7 +81,9 @@
     var banned = banText(u);
     kvRow('状态', u.disabled ? '已禁用' : (banned || '正常'));
     if (banned) {
-      kvRow('封禁原因', u.ban_reason || '');
+      kvRow('处罚等级', banLevelText(u.ban_level));
+      kvRow('原因', u.ban_reason || '');
+      kvRow('窗口内违规', String(u.strike_count || 0) + ' 次');
       kvRow('累计触发', String(u.ban_count || 0) + ' 次');
     }
     kvRow('网盘', u.cookie_bound ? '夸克网盘 - 已绑定' : '未绑定');
@@ -96,8 +106,8 @@
       function () { return act(u.id, { disabled: !u.disabled },
         u.disabled ? '已启用' : '已禁用（会话已清除）'); }));
     if (banned) {
-      ops.appendChild(opBtn('解除临时封禁',
-        function () { return act(u.id, { unban: true }, '已解除临时封禁'); }));
+      ops.appendChild(opBtn('解除处罚',
+        function () { return act(u.id, { unban: true }, '已解除处罚并重置分级'); }));
     }
     ops.appendChild(opBtn('重置密码', function () {
       var pw = prompt('输入新密码（至少 8 位）');

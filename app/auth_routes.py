@@ -64,11 +64,19 @@ async def login(request: Request):
         body = await request.json()
     except Exception:
         return JSONResponse({"detail": "请求体必须是 JSON"}, status_code=400)
+    ip = abuse.client_ip(request)
+    wait = abuse.login_block_remaining(ip)
+    if wait:
+        return JSONResponse(
+            {"detail": f"登录失败次数过多，请 {max(1, wait // 60)} 分钟后再试"},
+            status_code=429, headers={"Retry-After": str(wait)})
     email = (body.get("email") or "").strip().lower()
     user = db.get_user_by_email(config.DB_PATH, email)
     if not user or not verify_password(body.get("password") or "",
                                        user["password_hash"]):
+        abuse.login_failed(ip)
         return JSONResponse({"detail": "邮箱或密码错误"}, status_code=401)
+    abuse.login_succeeded(ip)
     if user["disabled"]:
         return JSONResponse({"detail": "账号已被禁用"}, status_code=403)
     message = abuse.ban_message(user)

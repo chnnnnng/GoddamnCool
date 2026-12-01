@@ -26,10 +26,18 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "_cache", {
         "ABUSE_GUARD_ENABLED": True,
         "ABUSE_BAN_HOURS": 6,
+        "ABUSE_ESCALATE_HOURS": 168,
+        "ABUSE_COOLDOWN_MINUTES": 10,
+        "ABUSE_STRIKE_WINDOW": 86400,
         "ABUSE_RATE_LIMIT": 0,
         "ABUSE_HEAVY_LIMIT": 0,
         "ABUSE_IP_LIMIT": 0,
         "ABUSE_IP_WINDOW": 600,
+        "ABUSE_COMBO_IP_LIMIT": 0,
+        "ABUSE_COMBO_UA_LIMIT": 0,
+        "LOGIN_MAX_FAILURES": 10,
+        "LOGIN_WINDOW": 300,
+        "LOGIN_BLOCK_MINUTES": 15,
     })
     yield path
     abuse.reset()
@@ -52,10 +60,26 @@ def stream(token, vid="tt1"):
 
 # ---------- 频率 ----------
 
-def test_rate_limit_bans_and_stream_returns_empty(env, monkeypatch):
+def test_rate_limit_cooldown_then_ban(env, monkeypatch):
+    """首次超限 10 分钟短冷却；冷却结束（窗口内）再犯升级为 6 小时封禁。"""
     set_limits(monkeypatch, ABUSE_RATE_LIMIT=3)
     user = make_user(env)
     tok = user["stream_token"]
+    for _ in range(3):
+        assert client.get(f"/s/{tok}/x.json").status_code == 404
+    r = client.get(f"/s/{tok}/x.json")
+    assert r.status_code == 403 and "限制" in r.json()["detail"]
+
+    saved = db.get_user(env, user["id"])
+    left = saved["banned_until"] - time.time()
+    assert 0 < left <= 11 * 60
+    assert saved["ban_count"] == 1 and saved["ban_level"] == 1
+    assert "请求" in saved["ban_reason"]
+
+    # 冷却结束但保留分级计数：再犯一次即升级为二级 6 小时封禁
+    with sqlite3.connect(env) as c:
+        c.execute("UPDATE users SET banned_until = ? WHERE id = ?",
+                  (time.time() - 1, user["id"]))
     for _ in range(3):
         assert client.get(f"/s/{tok}/x.json").status_code == 404
     r = client.get(f"/s/{tok}/x.json")
@@ -63,7 +87,7 @@ def test_rate_limit_bans_and_stream_returns_empty(env, monkeypatch):
 
     saved = db.get_user(env, user["id"])
     assert saved["banned_until"] > time.time() + 5 * 3600
-    assert saved["ban_count"] == 1 and "请求" in saved["ban_reason"]
+    assert saved["ban_count"] == 2 and saved["ban_level"] == 2
 
     # Stremio 取流：封禁期间返回合法空结果 + 可读状态，避免客户端报错
     r = stream(tok)
@@ -74,21 +98,44 @@ def test_rate_limit_bans_and_stream_returns_empty(env, monkeypatch):
     assert client.get(f"/s/{tok}/manifest.json").status_code == 200
 
 
+def test_penalty_escalation(env, monkeypatch):
+    set_limits(monkeypatch, ABUSE_COOLDOWN_MINUTES=10, ABUSE_BAN_HOURS=6,
+               ABUSE_ESCALATE_HOURS=168, ABUSE_STRIKE_WINDOW=86400)
+    now = time.time()
+    # 首次：一级短冷却
+    assert abuse.next_penalty({}, now) == (1, 1, 600)
+    # 窗口内第二次：二级 6 小时
+    assert abuse.next_penalty({"last_strike_at": now - 60, "strike_count": 1},
+                              now) == (2, 2, 6 * 3600)
+    # 窗口内第三次：三级重罚
+    assert abuse.next_penalty({"last_strike_at": now - 60, "strike_count": 2},
+                              now) == (3, 3, 168 * 3600)
+    # 超出窗口重新从一级开始
+    assert abuse.next_penalty({"last_strike_at": now - 90000,
+                               "strike_count": 5}, now) == (1, 1, 600)
+    # 高置信度（多网络 + 多 UA）至少按二级处理
+    assert abuse.next_penalty({}, now, high_confidence=True) == (1, 2, 6 * 3600)
+
+
 def test_heavy_limit_only_counts_expensive_requests(env, monkeypatch):
     set_limits(monkeypatch, ABUSE_HEAVY_LIMIT=2)
     user = make_user(env)
-    headers = {"X-Session-Token": ""}
     token = new_session_token()
     db.create_session(env, token, user["id"], 3600)
-    headers["X-Session-Token"] = token
+    headers = {"X-Session-Token": token}
     # inspect 是高价接口（会打网盘）；空 body 立即 400，不真正打上游
     for _ in range(2):
         r = client.post("/api/candidates/inspect", json={}, headers=headers)
         assert r.status_code == 400
     # 廉价接口不计入 heavy
     assert client.get("/api/me/tasks", headers=headers).status_code == 200
+    # 首次超限：一级短冷却，网页 API 返回 429
     r = client.post("/api/candidates/inspect", json={}, headers=headers)
-    assert r.status_code == 403 and "取流/搜索" in r.json()["detail"]
+    assert r.status_code == 429 and "取流/搜索" in r.json()["detail"]
+    assert r.json()["ban_level"] == 1
+    # 冷却期间普通接口同样被拦截
+    r = client.get("/api/me/tasks", headers=headers)
+    assert r.status_code == 429
 
 
 # ---------- 多地 ----------
@@ -115,6 +162,27 @@ def test_same_network_and_private_ips_do_not_trigger(env, monkeypatch):
         r = client.get(f"/s/{tok}/x.json", headers={"X-Forwarded-For": ip})
         assert r.status_code == 404
     assert db.get_user(env, user["id"])["banned_until"] == 0
+
+
+def test_combo_multi_network_and_ua_triggers_ban(env, monkeypatch):
+    """多个网络 + 多个客户端标识的共享特征：即使未超多地阈值也至少二级封禁。"""
+    set_limits(monkeypatch, ABUSE_IP_LIMIT=0, ABUSE_COMBO_IP_LIMIT=3,
+               ABUSE_COMBO_UA_LIMIT=3)
+    user = make_user(env)
+    tok = user["stream_token"]
+    for ip, ua in (("1.1.1.1", "client-a/1.0"),
+                   ("2.2.2.2", "client-b/1.0")):
+        r = client.get(f"/s/{tok}/x.json",
+                       headers={"X-Forwarded-For": ip, "User-Agent": ua})
+        assert r.status_code == 404
+    r = client.get(f"/s/{tok}/x.json",
+                   headers={"X-Forwarded-For": "3.3.3.3",
+                            "User-Agent": "client-c/1.0"})
+    assert r.status_code == 403 and "疑似账号共享" in r.json()["detail"]
+    saved = db.get_user(env, user["id"])
+    assert saved["ban_level"] == 2
+    assert saved["banned_until"] > time.time() + 5 * 3600
+    assert saved["strike_count"] == 1  # 首次触发，但高置信度直接二级
 
 
 def test_ip_prefix_normalization():
@@ -204,3 +272,40 @@ def test_guard_can_be_disabled(env, monkeypatch):
     # 关闭总开关后，已有封禁也不再拦截（便于误判时紧急放行）
     db.ban_user(env, user["id"], 6, "测试", "rate")
     assert client.get(f"/s/{tok}/x.json").status_code == 404
+
+
+# ---------- 登录防爆破 ----------
+
+def test_login_bruteforce_blocked_by_ip(env, monkeypatch):
+    set_limits(monkeypatch, LOGIN_MAX_FAILURES=2, LOGIN_WINDOW=300,
+               LOGIN_BLOCK_MINUTES=15)
+    make_user(env, "victim@test.io")
+    bad = {"email": "victim@test.io", "password": "wrong-password"}
+    ip = {"X-Forwarded-For": "8.8.8.8"}
+    assert client.post("/api/auth/login", json=bad, headers=ip).status_code == 401
+    assert client.post("/api/auth/login", json=bad, headers=ip).status_code == 401
+    r = client.post("/api/auth/login", json=bad, headers=ip)
+    assert r.status_code == 429 and "登录失败次数过多" in r.json()["detail"]
+    assert int(r.headers["Retry-After"]) > 0
+
+    # 封锁只针对来源 IP：其它 IP 仍可用正确密码登录
+    r = client.post("/api/auth/login",
+                    json={"email": "victim@test.io", "password": "password123"},
+                    headers={"X-Forwarded-For": "9.9.9.9"})
+    assert r.status_code == 200 and r.json()["token"]
+
+
+def test_login_success_clears_ip_failures(env, monkeypatch):
+    set_limits(monkeypatch, LOGIN_MAX_FAILURES=3, LOGIN_WINDOW=300)
+    make_user(env, "ok@test.io")
+    ip = {"X-Forwarded-For": "7.7.7.7"}
+    bad = {"email": "ok@test.io", "password": "nope"}
+    good = {"email": "ok@test.io", "password": "password123"}
+    for _ in range(2):
+        assert client.post("/api/auth/login", json=bad, headers=ip).status_code == 401
+    assert client.post("/api/auth/login", json=good, headers=ip).status_code == 200
+    # 成功登录已清零：再失败两次仍是 401，第三次失败才触发封锁
+    for _ in range(2):
+        assert client.post("/api/auth/login", json=bad, headers=ip).status_code == 401
+    assert client.post("/api/auth/login", json=bad, headers=ip).status_code == 401
+    assert client.post("/api/auth/login", json=bad, headers=ip).status_code == 429

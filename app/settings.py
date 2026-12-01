@@ -20,11 +20,19 @@ EDITABLE: dict[str, type] = {
     "LITE_DAILY_STREAMING_LIMIT": int, # Lite 用户每日 Stremio 在线播放次数上限
     "LITE_DAILY_STREMIO_SEARCH_LIMIT": int,  # Lite 用户每日 Stremio 目录搜索次数上限
     "ABUSE_GUARD_ENABLED": bool,    # 反滥用总开关
-    "ABUSE_BAN_HOURS": int,         # 触发后临时封禁小时数
+    "ABUSE_BAN_HOURS": int,         # 二级处罚：封禁小时数
+    "ABUSE_ESCALATE_HOURS": int,    # 三级处罚：累犯封禁小时数
+    "ABUSE_COOLDOWN_MINUTES": int,  # 一级处罚：短冷却分钟数
+    "ABUSE_STRIKE_WINDOW": int,     # 分级计数窗口秒数
     "ABUSE_RATE_LIMIT": int,        # 全部 /s/ 与 /api/ 请求每分钟上限（0 关闭）
     "ABUSE_HEAVY_LIMIT": int,       # 取流/搜索/转存等高价请求每分钟上限（0 关闭）
     "ABUSE_IP_LIMIT": int,          # 窗口内允许的不同网络前缀数（0 关闭多地检测）
     "ABUSE_IP_WINDOW": int,         # 多地检测窗口秒数
+    "ABUSE_COMBO_IP_LIMIT": int,    # 高置信度组合：网络数阈值
+    "ABUSE_COMBO_UA_LIMIT": int,    # 高置信度组合：客户端标识数阈值
+    "LOGIN_MAX_FAILURES": int,      # 同一 IP 登录失败次数上限
+    "LOGIN_WINDOW": int,            # 登录失败计数窗口秒数
+    "LOGIN_BLOCK_MINUTES": int,     # 登录失败超限后封锁分钟数
     "SEARCH_LIMIT": int,            # 单次搜索返回候选数上限
     "INSPECT_TOP_N": int,           # 普通链：TOP N alive 候选做 inspect_share（规格排序前的匹配度排序上取）
     "MIN_VIDEO_SIZE_H": float,      # 普通链：小于此 GB 数的候选归"存疑"档（0 关闭）
@@ -88,12 +96,20 @@ SETTINGS_META: dict[str, str] = {
     "LITE_DAILY_TRANSFER_LIMIT": "Lite 用户每日转存次数上限（Pro 不限）",
     "LITE_DAILY_STREAMING_LIMIT": "Lite 用户每日 Stremio 在线播放次数上限（Pro 不限）",
     "LITE_DAILY_STREMIO_SEARCH_LIMIT": "Lite 用户每日 Stremio 目录搜索次数上限（Pro 不限）",
-    "ABUSE_GUARD_ENABLED": "反滥用总开关：检测到异常频率或多地登录时临时封禁账号（管理员不受限）",
-    "ABUSE_BAN_HOURS": "触发反滥用后的临时封禁小时数（默认 6，范围 1~720）",
+    "ABUSE_GUARD_ENABLED": "反滥用总开关：检测到异常频率/多地共享时按等级短冷却或封禁（管理员不受限；关闭后立即放行已有处罚）",
+    "ABUSE_BAN_HOURS": "二级处罚：24 小时内再次违规的封禁小时数（默认 6，范围 1~720）",
+    "ABUSE_ESCALATE_HOURS": "三级处罚：24 小时内第三次及以后违规的封禁小时数（默认 168，即 7 天）",
+    "ABUSE_COOLDOWN_MINUTES": "一级处罚：首次违规的短冷却分钟数（默认 10；期间网页 API 返回 429）",
+    "ABUSE_STRIKE_WINDOW": "分级计数窗口（秒，默认 86400，即 24 小时；窗口过后重新从一级开始）",
     "ABUSE_RATE_LIMIT": "同一用户每分钟全部请求上限（洪泛兜底；0 关闭，默认 300）",
     "ABUSE_HEAVY_LIMIT": "同一用户每分钟取流/搜索/转存等高成本请求上限（0 关闭，默认 20）",
     "ABUSE_IP_LIMIT": "同一用户短时间允许多少个不同网络（IPv4 /24、IPv6 /48；0 关闭多地检测，默认 4）",
-    "ABUSE_IP_WINDOW": "多地检测的时间窗口（秒，默认 600，即 10 分钟）",
+    "ABUSE_IP_WINDOW": "多地/组合检测的时间窗口（秒，默认 600，即 10 分钟）",
+    "ABUSE_COMBO_IP_LIMIT": "高置信度组合：窗口内不同网络数达到该值（默认 3，0 关闭组合检测）",
+    "ABUSE_COMBO_UA_LIMIT": "高置信度组合：窗口内不同客户端标识（UA）数达到该值（默认 3）；与网络数同时达标至少按 6 小时档处理",
+    "LOGIN_MAX_FAILURES": "登录防爆破：同一 IP 在窗口内失败多少次后封锁（默认 10，0 关闭）",
+    "LOGIN_WINDOW": "登录失败计数窗口（秒，默认 300）",
+    "LOGIN_BLOCK_MINUTES": "登录失败超限后封锁该 IP 的分钟数（默认 15）",
     "SEARCH_LIMIT": "单次搜索返回的候选数量上限",
     "INSPECT_TOP_N": "普通链：TOP N alive 候选做 inspect_share（按匹配度降序取，admin 可配）",
     "MIN_VIDEO_SIZE_H": "普通链：内容体积小于此 GB 数的候选归「存疑」档（0 关闭体积筛选）",

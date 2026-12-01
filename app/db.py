@@ -132,6 +132,17 @@ def init(db_path: str, secret_key: str) -> None:
         if "ban_count" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN "
                       "ban_count INTEGER NOT NULL DEFAULT 0")
+        # 分级处罚：ban_level 1=短冷却 2=封禁 3=累犯重罚；
+        # strike_count/last_strike_at 用于在窗口内累加违规次数。
+        if "ban_level" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN "
+                      "ban_level INTEGER NOT NULL DEFAULT 0")
+        if "strike_count" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN "
+                      "strike_count INTEGER NOT NULL DEFAULT 0")
+        if "last_strike_at" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN "
+                      "last_strike_at REAL NOT NULL DEFAULT 0")
         # 反滥用审计：每次触发封禁都留痕，便于事后复核误判与调参。
         c.execute(
             """CREATE TABLE IF NOT EXISTS abuse_events (
@@ -878,15 +889,23 @@ def delete_user(db_path: str, user_id: str) -> bool:
 # ---- 反滥用：临时封禁与审计事件 ----
 
 def ban_user(db_path: str, user_id: str, hours: float, reason: str = "",
-             kind: str = "", ip: str = "") -> float:
-    """临时封禁用户，返回解封时间（unix ts）。重复封禁以最后一次为准。"""
-    until = time.time() + max(1.0, float(hours)) * 3600
+             kind: str = "", ip: str = "", strikes: int | None = None,
+             level: int = 0) -> float:
+    """临时处罚用户，返回结束时间（unix ts）。
+
+    hours 为处罚时长；strikes/level 由反滥用分级逻辑传入（手动调用可省略）。
+    重复处罚以最后一次为准，ban_count 累计触发次数。
+    """
+    now = time.time()
+    until = now + max(1.0 / 60, float(hours)) * 3600
     with _lock, _conn(db_path) as c:
         c.execute(
             """UPDATE users SET banned_until = ?, ban_reason = ?,
-                   ban_count = ban_count + 1
+                   ban_level = ?, ban_count = ban_count + 1,
+                   strike_count = COALESCE(?, strike_count),
+                   last_strike_at = ?
                WHERE id = ?""",
-            (until, reason, user_id),
+            (until, reason, int(level), strikes, now, user_id),
         )
         c.execute(
             """INSERT INTO abuse_events (user_id, kind, detail, ip)
@@ -897,9 +916,12 @@ def ban_user(db_path: str, user_id: str, hours: float, reason: str = "",
 
 
 def unban_user(db_path: str, user_id: str) -> bool:
+    """解除临时处罚，并清零分级计数（管理员人工放行视为重新开始）。"""
     with _lock, _conn(db_path) as c:
         cur = c.execute(
-            "UPDATE users SET banned_until = 0, ban_reason = '' WHERE id = ?",
+            """UPDATE users SET banned_until = 0, ban_reason = '',
+                   ban_level = 0, strike_count = 0, last_strike_at = 0
+               WHERE id = ?""",
             (user_id,))
     return cur.rowcount > 0
 
