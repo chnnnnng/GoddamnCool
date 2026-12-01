@@ -213,10 +213,11 @@ def test_manifest_schema(monkeypatch):
     m = r.json()
     for key in ("id", "version", "name", "description", "resources", "types", "idPrefixes"):
         assert key in m
-    assert m["resources"] == ["stream"]
+    # catalog/meta 默认开启：自带目录与详情，无需再装 Cinemeta
+    assert m["resources"] == ["catalog", "meta", "stream"]
     assert m["idPrefixes"] == ["tt"]
     assert "movie" in m["types"] and "series" in m["types"]
-    assert "catalogs" in m
+    assert any(c["id"] == "gdc.trending" for c in m["catalogs"])
 
 
 def test_manifest_invalid_token_404():

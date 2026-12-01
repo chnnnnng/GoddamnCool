@@ -4,29 +4,70 @@
 播放/搜索/转存，任务按用户隔离；未绑定 Cookie 时不阻断 drpys 直链兜底，
 绑定引导流附在直链之后。
 """
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from . import config, db, settings
+from .meta import catalogs
+from .meta import service as meta_service
 from .stream_service import StreamService
 
 router = APIRouter()
 service = StreamService()
 
+_TYPE_LABEL = {"movie": "电影", "series": "剧集"}
+
+
+def _manifest_catalogs() -> list[dict]:
+    """按目录定义表生成 manifest.catalogs；关闭 catalog 时返回空。"""
+    if not settings.get("CATALOG_ENABLED"):
+        return []
+    app_name = settings.get("APP_NAME")
+    page_size = settings.get("CATALOG_PAGE_SIZE") or 20
+    out: list[dict] = []
+    for vtype in ("movie", "series"):
+        for cid, definition in catalogs.CATALOGS.items():
+            extra = []
+            for name in definition.get("extras", ()):
+                if name == "search":
+                    extra.append({"name": "search", "isRequired": True})
+                elif cid == "gdc.year" and name == "genre":
+                    # Stremio 只识别 genre extra：像 tmdb-addon 一样用 genre 承载年份下拉
+                    extra.append({"name": "genre", "isRequired": False,
+                                  "options": catalogs.year_options()})
+                else:
+                    extra.append({"name": name, "isRequired": False,
+                                  "options": catalogs.genre_options(vtype)})
+            extra.append({"name": "skip", "isRequired": False})
+            out.append({
+                "type": vtype,
+                "id": cid,
+                "name": f"{app_name} · {definition['name']}{_TYPE_LABEL[vtype]}",
+                "pageSize": page_size,
+                "extra": extra,
+            })
+    return out
+
 
 def _manifest() -> dict:
     # id/描述/图标均可由管理员在线配置（ADDON_ID 变更后 Stremio 视为新 Add-on）
+    resources: list[str] = []
+    if settings.get("CATALOG_ENABLED"):
+        resources.append("catalog")
+    if settings.get("META_ENABLED"):
+        resources.append("meta")
+    resources.append("stream")
     m = {
         "id": settings.get("ADDON_ID") or config.ADDON_ID,
         "version": config.ADDON_VERSION,
         "name": settings.get("APP_NAME"),
         "description": settings.get("ADDON_DESCRIPTION") or config.ADDON_DESCRIPTION,
         "contactEmail": config.ADDON_CONTACT_EMAIL,
-        "resources": ["stream"],
+        "resources": resources,
         "types": ["movie", "series"],
-        "catalogs": [],
+        "catalogs": _manifest_catalogs(),
         "idPrefixes": ["tt"],
     }
     icon = settings.get("ADDON_ICON")
@@ -61,6 +102,51 @@ async def user_manifest(stream_token: str):
         return JSONResponse({"detail": "Add-on 地址无效或账号已禁用"},
                             status_code=404)
     return _manifest()
+
+
+def _parse_extra(extra_path: str | None, request: Request) -> dict:
+    """解析 catalog 的 extra：同时兼容路径段与查询串两种传法。"""
+    out: dict = {}
+    if extra_path:
+        raw = extra_path[:-5] if extra_path.endswith(".json") else extra_path
+        out.update(dict(parse_qsl(raw, keep_blank_values=True)))
+    for key, value in request.query_params.items():
+        out.setdefault(key, value)
+    return out
+
+
+async def _catalog_response(stream_token: str, vtype: str, catalog_id: str,
+                            extra_path: str | None, request: Request) -> JSONResponse:
+    user = db.get_user_by_stream_token(config.DB_PATH, stream_token)
+    if not user or user["disabled"] or vtype not in ("movie", "series"):
+        return JSONResponse({"metas": []})
+    extra = _parse_extra(extra_path, request)
+    metas = await meta_service.get_catalog(vtype, catalog_id, extra=extra,
+                                           user_id=user["id"])
+    return JSONResponse({"metas": metas})
+
+
+@router.get("/s/{stream_token}/catalog/{vtype}/{catalog_id}.json")
+async def user_catalog(stream_token: str, vtype: str, catalog_id: str,
+                       request: Request):
+    return await _catalog_response(stream_token, vtype, catalog_id, None, request)
+
+
+@router.get("/s/{stream_token}/catalog/{vtype}/{catalog_id}/{extra:path}.json")
+async def user_catalog_extra(stream_token: str, vtype: str, catalog_id: str,
+                             extra: str, request: Request):
+    return await _catalog_response(stream_token, vtype, catalog_id, extra, request)
+
+
+@router.get("/s/{stream_token}/meta/{vtype}/{meta_id}.json")
+async def user_meta(stream_token: str, vtype: str, meta_id: str):
+    user = db.get_user_by_stream_token(config.DB_PATH, stream_token)
+    if not user or user["disabled"]:
+        return JSONResponse({"detail": "Add-on 地址无效或账号已禁用"}, status_code=404)
+    if vtype not in ("movie", "series"):
+        return JSONResponse({"meta": {}})
+    meta = await meta_service.get_meta(vtype, meta_id)
+    return JSONResponse({"meta": meta or {}})
 
 
 @router.get("/s/{stream_token}/stream/{vtype}/{video_id}.json")

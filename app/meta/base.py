@@ -45,6 +45,15 @@ class VideoMeta:
         self.videos: list[dict] = meta.get("videos", []) or []
         self.poster_path: str | None = meta.get("poster_path") or None
         self.backdrop_path: str | None = meta.get("backdrop_path") or None
+        # Stremio catalog/meta 需要的展示字段（catalog provider 填充）
+        self.description: str = meta.get("description") or meta.get("overview") or ""
+        self.genres: list[str] = meta.get("genres") or []
+        self.imdb_rating: str = str(meta.get("imdbRating")
+                                    or meta.get("imdb_rating") or "")
+        self.runtime: str = str(meta.get("runtime") or "")
+        self.status: str = meta.get("status") or ""
+        self.release_info: str = str(meta.get("releaseInfo") or year_raw or "")
+        self.logo_path: str | None = meta.get("logo_path") or None
         if image_base:
             self.IMAGE_BASE = image_base
 
@@ -65,6 +74,11 @@ class VideoMeta:
         if not self.backdrop_path:
             return None
         return f"{self.IMAGE_BASE}/{size}{self.backdrop_path}"
+
+    def logo_url(self, size: str = "w300") -> str | None:
+        if not self.logo_path:
+            return None
+        return f"{self.IMAGE_BASE}/{size}{self.logo_path}"
 
     def episode_title(self, season: int, episode: int) -> str | None:
         for v in self.videos:
@@ -103,3 +117,24 @@ class MetaProvider(ABC):
                                     db_path: str | None = None) -> tuple[VideoMeta | None, str]:
         """独立搜索用：按关键词匹配 imdb_id + 完整 meta。
         返回 (meta, imdb_id)；都匹配不到返回 (None, '')。"""
+
+    # ---------- 可选：Stremio catalog 数据源 ----------
+    # 默认实现返回空列表，未实现目录能力的 provider 不影响现有 stream/meta。
+
+    async def trending(self, vtype: str, *, language: str = "zh-CN", page: int = 1,
+                       db_path: str | None = None, transport=None) -> list[VideoMeta]:
+        """trending 榜单。返回带 IMDb ID 的 VideoMeta 列表（无 IMDb 的条目应剔除）。"""
+        return []
+
+    async def discover(self, vtype: str, *, sort: str = "popularity.desc",
+                       genre: str | None = None, year: str | None = None,
+                       language: str = "zh-CN", page: int = 1,
+                       db_path: str | None = None, transport=None) -> list[VideoMeta]:
+        """按条件发现（高分/最新/按年）。genre 为 TMDB 类型 ID 字符串。"""
+        return []
+
+    async def search(self, vtype: str, keyword: str, *, language: str = "zh-CN",
+                     page: int = 1, db_path: str | None = None,
+                     transport=None) -> list[VideoMeta]:
+        """关键词搜索（供 Stremio 搜索目录）。返回带 IMDb ID 的列表。"""
+        return []

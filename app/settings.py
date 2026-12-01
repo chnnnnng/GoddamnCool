@@ -29,6 +29,13 @@ EDITABLE: dict[str, type] = {
     "PANSOU_PASSWORD": str,         # PanSou 登录密码（回显打码；留空则不鉴权）
     "META_PROVIDER": str,           # 元数据源：tmdb（默认）/ 未来可扩展 douban/omdb
     "TMDB_API_KEY": str,            # TMDB API Key（管理员统一填写，用户不可见）
+    "CATALOG_ENABLED": bool,        # 是否对外提供 Stremio catalog（自带目录）
+    "META_ENABLED": bool,           # 是否对外提供 Stremio meta（自带详情）
+    "META_VIDEOS_ENABLED": bool,    # 剧集 meta 是否返回分集列表（关闭可省 TMDB 调用）
+    "CATALOG_PAGE_SIZE": int,       # catalog 单页返回条数
+    "CATALOG_CACHE_TTL": int,       # 热门/高分目录缓存秒数
+    "CATALOG_SEARCH_TTL": int,      # 搜索目录缓存秒数
+    "CATALOG_REGION": str,          # catalog/meta 语言（如 zh-CN）
     "LLM_API_BASE": str,            # 大语言模型 API 地址（OpenAI 兼容，留空禁用 AI 功能）
     "LLM_API_KEY": str,             # 大语言模型 API Key（管理员统一填写，回显打码）
     "LLM_MODEL": str,               # 大语言模型名称（如 gpt-4o-mini / qwen-plus）
@@ -84,6 +91,13 @@ SETTINGS_META: dict[str, str] = {
     "PANSOU_PASSWORD": "PanSou 登录密码（有鉴权实例必填；保存后回显打码，留空不鉴权）",
     "META_PROVIDER": "影视元数据源（默认 tmdb；未来可扩展 douban/omdb，需先在 meta/ 下加派生类并注册）",
     "TMDB_API_KEY": "TMDB API Key（32 位十六进制，管理员统一填写，普通用户不可见）",
+    "CATALOG_ENABLED": "是否对外提供 Stremio 目录（catalog）能力（关闭后 Discover 不再显示 GDC 目录）",
+    "META_ENABLED": "是否对外提供 Stremio 影片详情（meta）能力（关闭后需依赖其它插件提供详情）",
+    "META_VIDEOS_ENABLED": "剧集详情是否返回分集列表（关闭后剧集无法在 Stremio 展开选集）",
+    "CATALOG_PAGE_SIZE": "catalog 单页返回条数（Stremio 默认 20）",
+    "CATALOG_CACHE_TTL": "热门/高分等目录缓存秒数（默认 21600，即 6 小时）",
+    "CATALOG_SEARCH_TTL": "搜索目录缓存秒数（默认 3600，即 1 小时）",
+    "CATALOG_REGION": "catalog 目录语言（如 zh-CN；meta 详情始终中英双语）",
     "LLM_API_BASE": "大语言模型 API 地址（OpenAI 兼容，如 https://api.openai.com/v1，"
                     "留空禁用 AI 精选/文件名解析等高级功能）",
     "LLM_API_KEY": "大语言模型 API Key（管理员统一填写，保存后回显打码，普通用户不可见）",

@@ -65,6 +65,15 @@ CHECKTMDB_HOSTS_URL = ("https://cdn.jsdelivr.net/gh/cnwikee/CheckTMDB@main/"
 # 元数据源选择（admin 可在线切换）。默认 tmdb，未来可扩展 douban/omdb 等。
 META_PROVIDER: str = os.environ.get("META_PROVIDER", "tmdb")
 
+# Stremio catalog / meta 能力（GoddamnCool 自带目录与详情，无需再装 Cinemeta）
+CATALOG_ENABLED: bool = os.environ.get("CATALOG_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+META_ENABLED: bool = os.environ.get("META_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+META_VIDEOS_ENABLED: bool = os.environ.get("META_VIDEOS_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+CATALOG_PAGE_SIZE: int = int(os.environ.get("CATALOG_PAGE_SIZE", "20"))
+CATALOG_CACHE_TTL: int = int(os.environ.get("CATALOG_CACHE_TTL", "21600"))
+CATALOG_SEARCH_TTL: int = int(os.environ.get("CATALOG_SEARCH_TTL", "3600"))
+CATALOG_REGION: str = os.environ.get("CATALOG_REGION", "zh-CN")
+
 # 外部资源检索（阶段 3）：PanSou 聚合搜索实例（github.com/fish2018/pansou，MIT）。
 # 默认公开实例，可替换为自部署地址；搜索为 JSON 文本级流量，几乎无带宽开销。
 PANSOU_BASE_URL: str = os.environ.get("PANSOU_BASE_URL", "https://so.252035.xyz").rstrip("/")

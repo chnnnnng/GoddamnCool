@@ -5,6 +5,7 @@ VideoMeta 统一在 meta/base.py 定义。"""
 from __future__ import annotations
 
 import asyncio
+import datetime
 import ipaddress
 import logging
 import time
@@ -18,6 +19,9 @@ log = logging.getLogger(__name__)
 
 _LANG_ZH, _LANG_EN = "zh-CN", "en-US"
 _HOST_REFRESH = 86400.0
+# tmdb_cache 中 meta 数据的结构版本；缺失/过旧时视为 miss 重新拉取，
+# 这样新增 genres/runtime/分集缩略图等字段后旧缓存会自动刷新。
+META_VERSION = 2
 
 
 class TMDBMetaProvider(MetaProvider):
@@ -26,6 +30,7 @@ class TMDBMetaProvider(MetaProvider):
     def __init__(self):
         self._host = ""       # 当前 TMDB 访问主机（域名或 IP），进程内缓存
         self._host_ts = 0.0
+        self._genres: dict[str, dict[int, str]] = {}  # vtype -> {genre_id: name}
 
     @property
     def configured(self) -> bool:
@@ -95,23 +100,49 @@ class TMDBMetaProvider(MetaProvider):
         return r.json()
 
     async def _tv_episodes(self, client, tmdb_id):
+        """拉取全部分集。用 append_to_response=season/N 按 ≤20 季批量化，
+        把 N 次季请求压成 ceil(N/20) 次，降低被 TMDB 限流的概率。"""
         r = await self._api_get(client, f"/tv/{tmdb_id}", {"language": _LANG_ZH})
         r.raise_for_status()
         seasons = [s["season_number"] for s in r.json().get("seasons", [])
-                   if s.get("season_number")]
+                   if s.get("season_number")]  # season 0（特别篇）跳过
         if not seasons:
             return []
+        batches = [seasons[i:i + 20] for i in range(0, len(seasons), 20)]
+        sem = asyncio.Semaphore(5)
 
-        async def one(sn):
-            rs = await self._api_get(client, f"/tv/{tmdb_id}/season/{sn}",
-                                     {"language": _LANG_ZH})
-            rs.raise_for_status()
-            return [{"season": sn, "episode": e["episode_number"],
-                     "name": e.get("name") or ""}
-                    for e in rs.json().get("episodes", []) if e.get("episode_number")]
+        def parse(sn, e):
+            if not e.get("episode_number"):
+                return None
+            return {"season": sn, "episode": e["episode_number"],
+                    "name": e.get("name") or "",
+                    "released": e.get("air_date") or "",
+                    "thumbnail": (f"https://image.tmdb.org/t/p/w300{e['still_path']}"
+                                  if e.get("still_path") else ""),
+                    "overview": e.get("overview") or "",
+                    "rating": (f"{e['vote_average']:.1f}"
+                               if e.get("vote_average") else ""),
+                    "runtime": e.get("runtime") or 0}
 
-        per_season = await asyncio.gather(*(one(s) for s in seasons))
-        return [v for eps in per_season for v in eps]
+        async def one(batch):
+            append = ",".join(f"season/{sn}" for sn in batch)
+            async with sem:
+                rs = await self._api_get(client, f"/tv/{tmdb_id}",
+                                         {"language": _LANG_ZH,
+                                          "append_to_response": append})
+                rs.raise_for_status()
+                data = rs.json()
+            out = []
+            for sn in batch:
+                season = data.get(f"season/{sn}") or {}
+                for e in season.get("episodes", []):
+                    parsed = parse(sn, e)
+                    if parsed:
+                        out.append(parsed)
+            return out
+
+        per_batch = await asyncio.gather(*(one(b) for b in batches))
+        return [v for eps in per_batch for v in eps]
 
     async def _external_ids(self, client, vtype: str, tmdb_id) -> dict:
         """TMDB search/find 结果不带 imdb_id，需要补调 external_ids。"""
@@ -123,6 +154,175 @@ class TMDBMetaProvider(MetaProvider):
         except Exception as e:
             log.warning("补调 external_ids 失败 %s/%s: %s", kind_path, tmdb_id, e)
             return {}
+
+    async def _detail(self, client, vtype: str, tmdb_id) -> dict:
+        """详情（含 genres/runtime/videos/credits/external_ids），失败抛异常。"""
+        kind = "movie" if vtype == "movie" else "tv"
+        r = await self._api_get(client, f"/{kind}/{tmdb_id}", {
+            "language": _LANG_ZH,
+            "append_to_response": "credits,external_ids,videos"})
+        r.raise_for_status()
+        return r.json()
+
+    async def _detail_best_effort(self, client, vtype: str, tmdb_id) -> dict | None:
+        try:
+            return await self._detail(client, vtype, tmdb_id)
+        except Exception as e:
+            log.info("TMDB 详情补充失败 %s/%s: %s", vtype, tmdb_id, e)
+            return None
+
+    @staticmethod
+    def _rating(vote) -> str:
+        try:
+            v = float(vote)
+        except (TypeError, ValueError):
+            return ""
+        return f"{v:.1f}" if v > 0 else ""
+
+    def _detail_extras(self, detail: dict | None, vtype: str, entry: dict,
+                       date: str) -> dict:
+        """从详情里挑出 Stremio 展示字段；detail 为空时回退到 find/search 条目。"""
+        if not detail:
+            return {"description": entry.get("overview") or "",
+                    "genres": [],
+                    "imdbRating": self._rating(entry.get("vote_average")),
+                    "runtime": "", "status": ""}
+        runtime = detail.get("runtime")
+        if vtype != "movie":
+            run_times = detail.get("episode_run_time") or []
+            runtime = run_times[0] if run_times else runtime
+        return {
+            "description": detail.get("overview") or entry.get("overview") or "",
+            "genres": [g.get("name") for g in (detail.get("genres") or [])
+                       if g.get("name")],
+            "imdbRating": self._rating(detail.get("vote_average")),
+            "runtime": str(runtime) if runtime else "",
+            "status": detail.get("status") or "",
+        }
+
+    # ---------- Stremio catalog 数据源 ----------
+
+    async def _genre_names(self, client, vtype: str) -> dict[int, str]:
+        """TMDB 类型列表（进程内缓存）：genre_id -> 中文名。"""
+        if self._genres.get(vtype):
+            return self._genres[vtype]
+        kind = "movie" if vtype == "movie" else "tv"
+        try:
+            r = await self._api_get(client, f"/genre/{kind}/list", {"language": _LANG_ZH})
+            r.raise_for_status()
+            self._genres[vtype] = {g["id"]: g["name"]
+                                   for g in r.json().get("genres", []) if g.get("id")}
+        except Exception as e:
+            log.warning("TMDB 类型列表获取失败 %s: %s", vtype, e)
+            self._genres[vtype] = {}
+        return self._genres[vtype]
+
+    async def _imdb_for(self, client, vtype: str, tmdb_id, db_path: str) -> str:
+        """解析并缓存 TMDB ID → IMDb ID（无 IMDb 时缓存空串，避免重复请求）。"""
+        cache_id = f"map:{vtype}:{tmdb_id}"
+        cached = db.get_tmdb_meta(db_path, cache_id, vtype, ttl=config.TMDB_META_TTL)
+        if cached is not None:
+            return cached.get("imdb_id") or ""
+        ext = await self._external_ids(client, vtype, tmdb_id)
+        imdb_id = (ext.get("imdb_id") or "").strip()
+        db.save_tmdb_meta(db_path, cache_id, vtype, {"imdb_id": imdb_id})
+        return imdb_id
+
+    async def _items_to_metas(self, client, vtype: str, items: list[dict],
+                              db_path: str) -> list[VideoMeta]:
+        """把 TMDB 列表结果转成 VideoMeta；补 IMDb ID，丢弃无 IMDb 的条目。"""
+        genre_map = await self._genre_names(client, vtype)
+        sem = asyncio.Semaphore(5)
+
+        async def one(item: dict) -> VideoMeta | None:
+            tmdb_id = item.get("id")
+            if not tmdb_id:
+                return None
+            async with sem:
+                imdb_id = await self._imdb_for(client, vtype, tmdb_id, db_path)
+            if not imdb_id:
+                return None
+            date = item.get("release_date") or item.get("first_air_date") or ""
+            names = [genre_map[g] for g in (item.get("genre_ids") or [])
+                     if g in genre_map]
+            return VideoMeta({
+                "imdb_id": imdb_id, "type": vtype,
+                "name": item.get("title") or item.get("name") or "",
+                "name_zh": item.get("title") or item.get("name") or "",
+                "releaseInfo": date[:4],
+                "description": item.get("overview") or "",
+                "imdbRating": self._rating(item.get("vote_average")),
+                "genres": names,
+                "poster_path": item.get("poster_path"),
+                "backdrop_path": item.get("backdrop_path"),
+            }, source_id=str(tmdb_id), source_kind="tmdb")
+
+        results = await asyncio.gather(*(one(i) for i in items))
+        return [m for m in results if m is not None]
+
+    async def trending(self, vtype: str, *, language: str = _LANG_ZH, page: int = 1,
+                       db_path: str | None = None, transport=None) -> list[VideoMeta]:
+        key = settings.get("TMDB_API_KEY")
+        if not key:
+            return []
+        path = db_path or config.DB_PATH
+        kind = "movie" if vtype == "movie" else "tv"
+        async with httpx.AsyncClient(timeout=15, transport=transport,
+                                     params={"api_key": key}) as client:
+            r = await self._api_get(client, f"/trending/{kind}/day",
+                                    {"language": language, "page": page})
+            r.raise_for_status()
+            return await self._items_to_metas(client, vtype,
+                                              r.json().get("results") or [], path)
+
+    async def discover(self, vtype: str, *, sort: str = "popularity.desc",
+                       genre: str | None = None, year: str | None = None,
+                       vote_count_gte: int | None = None,
+                       recent: str | None = None,
+                       language: str = _LANG_ZH, page: int = 1,
+                       db_path: str | None = None, transport=None) -> list[VideoMeta]:
+        key = settings.get("TMDB_API_KEY")
+        if not key:
+            return []
+        path = db_path or config.DB_PATH
+        kind = "movie" if vtype == "movie" else "tv"
+        params: dict = {"language": language, "page": page, "sort_by": sort}
+        if vote_count_gte:
+            params["vote_count.gte"] = vote_count_gte
+        if genre:
+            params["with_genres"] = genre
+        if year:
+            params["primary_release_year" if vtype == "movie"
+                   else "first_air_date_year"] = year
+        if recent:
+            today = datetime.date.today()
+            start = today - datetime.timedelta(days=60)
+            params[f"{recent}.gte"] = start.isoformat()
+            params[f"{recent}.lte"] = today.isoformat()
+        async with httpx.AsyncClient(timeout=15, transport=transport,
+                                     params={"api_key": key}) as client:
+            r = await self._api_get(client, f"/discover/{kind}", params)
+            r.raise_for_status()
+            return await self._items_to_metas(client, vtype,
+                                              r.json().get("results") or [], path)
+
+    async def search(self, vtype: str, keyword: str, *, language: str = _LANG_ZH,
+                     page: int = 1, db_path: str | None = None,
+                     transport=None) -> list[VideoMeta]:
+        key = settings.get("TMDB_API_KEY")
+        kw = (keyword or "").strip()
+        if not key or not kw:
+            return []
+        path = db_path or config.DB_PATH
+        kind = "movie" if vtype == "movie" else "tv"
+        async with httpx.AsyncClient(timeout=15, transport=transport,
+                                     params={"api_key": key}) as client:
+            r = await self._api_get(client, f"/search/{kind}",
+                                    {"query": kw, "language": language,
+                                     "include_adult": "false", "page": page})
+            r.raise_for_status()
+            return await self._items_to_metas(client, vtype,
+                                              r.json().get("results") or [], path)
 
     # ---------- 公共：元数据查询 ----------
 
@@ -147,7 +347,7 @@ class TMDBMetaProvider(MetaProvider):
         # 缓存 key 加 source_kind 前缀，避免 imdb_id "tt123" 和 tmdb_id "123" 撞车
         cache_id = f"{source_kind}:{source_id}"
         cached = db.get_tmdb_meta(path, cache_id, vtype, ttl=config.TMDB_META_TTL)
-        if cached:
+        if cached and cached.get("v") == META_VERSION:
             db.record_api_call(path, kind="tmdb", endpoint=f"fetch_meta.{vtype}.cache",
                                duration_ms=0, success=True,
                                meta={"source_id": source_id, "source_kind": source_kind,
@@ -183,10 +383,8 @@ class TMDBMetaProvider(MetaProvider):
                         log.info("TMDB 未收录 %s (%s:%s)", source_id, source_kind, vtype)
                         return None
                     peer = (en.get(key_map) or [{}])[0]
-                    # external_ids：/find 不返回 imdb_id，必须补调
                     tmdb_id = entry["id"]
-                    ext = await self._external_ids(client, vtype, tmdb_id)
-                    imdb_id = ext.get("imdb_id") or ""
+                    imdb_id = source_id  # /find 按 imdb 查询，主键即 source_id
 
                 elif source_kind == "tmdb":
                     kind_path = "movie" if vtype == "movie" else "tv"
@@ -199,23 +397,33 @@ class TMDBMetaProvider(MetaProvider):
                     entry = zh_resp.json()
                     peer = en_resp.json()
                     tmdb_id = source_id
-                    ext = await self._external_ids(client, vtype, tmdb_id)
-                    imdb_id = ext.get("imdb_id") or ""
+                    imdb_id = ""
                 else:
                     log.warning("未知 source_kind=%s，按 imdb 处理", source_kind)
                     return None
 
                 name_zh = (entry.get("title") or entry.get("name") or "").strip()
                 name_en = (peer.get("title") or peer.get("name") or "").strip()
+                # 详情补充：尽力补 genres/runtime/评分/简介；失败不影响基础元数据
+                detail = await self._detail_best_effort(client, vtype, tmdb_id)
+                if not imdb_id:
+                    imdb_id = (((detail or {}).get("external_ids") or {}).get("imdb_id")
+                               or "").strip()
+                if not imdb_id:
+                    ext = await self._external_ids(client, vtype, tmdb_id)
+                    imdb_id = (ext.get("imdb_id") or "").strip()
                 date = entry.get("release_date") or entry.get("first_air_date") or ""
-                videos = (await self._tv_episodes(client, entry["id"])) if vtype != "movie" else []
-                poster_path = entry.get("poster_path") or None
-                backdrop_path = entry.get("backdrop_path") or None
-                data = {"imdb_id": imdb_id, "type": vtype,
+                videos = (await self._tv_episodes(client, tmdb_id)) if vtype != "movie" else []
+                poster_path = ((detail or {}).get("poster_path")
+                               or entry.get("poster_path") or None)
+                backdrop_path = ((detail or {}).get("backdrop_path")
+                                 or entry.get("backdrop_path") or None)
+                data = {"v": META_VERSION, "imdb_id": imdb_id, "type": vtype,
                         "name": name_zh or name_en,
                         "name_zh": name_zh, "name_en": name_en,
                         "releaseInfo": date[:4], "videos": videos,
-                        "poster_path": poster_path, "backdrop_path": backdrop_path}
+                        "poster_path": poster_path, "backdrop_path": backdrop_path,
+                        **self._detail_extras(detail, vtype, entry, date)}
             db.save_tmdb_meta(path, cache_id, vtype, data)
             dur_ms = int((time.monotonic() - t0) * 1000)
             db.record_api_call(path, kind="tmdb", endpoint=f"fetch_meta.{vtype}",

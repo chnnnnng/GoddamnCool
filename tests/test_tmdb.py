@@ -58,6 +58,12 @@ def make_transport(calls, hosts=None, block_domain=False, dead_ips=(),
                       else (FIND_TV_ZH, FIND_TV_EN))
             return httpx.Response(200, json=zh if lang == "zh-CN" else en)
         if path == "/3/tv/60059":
+            append = request.url.params.get("append_to_response", "")
+            if append:
+                body = dict(TV_DETAIL)
+                for key in append.split(","):
+                    body[key] = SEASON
+                return httpx.Response(200, json=body)
             return httpx.Response(200, json=TV_DETAIL)
         if path.startswith("/3/tv/60059/season/"):
             return httpx.Response(200, json=SEASON)
@@ -160,7 +166,7 @@ async def test_domain_failure_switches_to_ip(meta_env):
     assert hosts.count("cdn.jsdelivr.net") >= 1   # 拉取了 CheckTMDB IP 表
     assert hosts.count("18.155.173.7") >= 1       # 后续请求走 IP 直连
     assert provider._host == "18.155.173.7"       # 进程内缓存当前 IP
-    assert "/3/tv/60059/season/1" in calls        # 季集请求也走 IP 直连
+    assert any(c == "/3/tv/60059" for c in calls)  # 季集请求也走 IP 直连
 
 
 async def test_domain_timeout_also_switches_to_ip(meta_env):
