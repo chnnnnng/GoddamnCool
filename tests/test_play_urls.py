@@ -1,5 +1,6 @@
 """drpys 直链取链：纯函数、服务编排、API 与 Stremio 兜底（全部离线 Mock）。"""
 import asyncio
+import time
 from urllib.parse import unquote
 
 import httpx
@@ -368,9 +369,12 @@ async def test_check_links_stops_after_enough_ok(monkeypatch):
     monkeypatch.setattr(dc, "_is_public_http_url", public)
     checked: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         checked.append(request.url.path)
-        return httpx.Response(206 if "ok" in request.url.path else 530)
+        if "ok" in request.url.path:
+            return httpx.Response(206)
+        await asyncio.sleep(0.05)   # 坏链慢，验证达标后不再等待它们
+        return httpx.Response(530)
 
     links = [DirectPlayLink(source="源A",
                             url=("https://media.test/ok.mp4" if i == 0
@@ -379,10 +383,30 @@ async def test_check_links_stops_after_enough_ok(monkeypatch):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
                                  follow_redirects=False) as check_client:
         count = await dc.check_links(check_client, links, 2.0, stop_after_ok=1)
-    assert count == 8                 # 第一批并发检查完即达标退出
+    assert count < 10                 # 达标即停，不再等慢链全查完
     assert links[0].check["ok"] is True
-    assert links[7].check is not None
-    assert links[8].check is None and links[9].check is None
+    assert links[-1].check is None    # 末尾未检查，留给 only_ok 过滤
+
+
+@pytest.mark.asyncio
+async def test_check_links_on_ok_callback(monkeypatch):
+    """每验证通过一条就回调一次，供超时前提前返回部分直链。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(206 if "ok" in request.url.path else 530)
+
+    ok: list = []
+    links = [DirectPlayLink(source="源A", url="https://media.test/ok.mp4"),
+             DirectPlayLink(source="源A", url="https://media.test/bad.mp4")]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        await dc.check_links(check_client, links, 2.0, stop_after_ok=2,
+                             on_ok=ok.append)
+    assert [link.url for link in ok] == ["https://media.test/ok.mp4"]
 
 
 @pytest.mark.asyncio
@@ -901,3 +925,68 @@ def test_stremio_route_no_cookie_without_drpys_shows_guide_only(
     streams = r.json()["streams"]
     assert len(streams) == 1
     assert streams[0]["externalUrl"].endswith("/panel")
+
+
+class _SlowPlayUrlService:
+    """模拟仍在后台取链的服务：先把已验证链接写进 progress，再迟迟不返回。"""
+
+    def __init__(self, links):
+        self.links = links
+
+    async def search_many(self, keywords, **kwargs):
+        progress = kwargs.get("progress")
+        if progress is not None:
+            progress.extend(self.links)
+        await asyncio.sleep(0.2)
+        return {"keyword": keywords[0] if keywords else "", "links": self.links,
+                "sources": ["源A"], "errors": [], "checked_sources": len(self.links)}
+
+
+@pytest.mark.asyncio
+async def test_stremio_fallback_returns_partial_before_deadline(
+        service_env, monkeypatch):
+    """取链超过 Stremio 超时窗口时，先返回已确认可播的部分直链而不是空列表。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 3, "DRPYS_CHECK": True}))
+    monkeypatch.setattr(ss, "DRPYS_STREAM_DEADLINE", 0.05)
+    links = [{"source": "源A", "title": "奥德赛",
+              "url": "https://media.test/1.mp4", "headers": {},
+              "check": {"ok": True, "status": 206, "error": None, "ms": 1}}]
+    monkeypatch.setattr(ss, "PlayUrlService",
+                        lambda db_path: _SlowPlayUrlService(links))
+    ss._drpys_inflight.clear()
+    meta = VideoMeta({"imdb_id": "tt9999999", "name": "奥德赛",
+                      "title": "奥德赛", "name_zh": "奥德赛", "type": "movie"})
+    started = time.monotonic()
+    streams = await ss.StreamService(db_path=service_env)._drpys_streams(
+        meta, "movie", None, None)
+    assert time.monotonic() - started < 0.2
+    assert [s["url"] for s in streams] == ["https://media.test/1.mp4"]
+    await asyncio.sleep(0.3)   # 让后台共享任务收尾，避免事件循环告警
+
+
+@pytest.mark.asyncio
+async def test_empty_result_cached_with_short_ttl(service_env, monkeypatch):
+    """空结果也做短期缓存，避免英文名兜底每次重跑完整取链。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_CACHE_TTL": 3600}))
+    saved: list = []
+    monkeypatch.setattr(db, "set_cache",
+                        lambda path, key, value, ttl: saved.append((key, ttl, value)))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [{
+                "name": "源A", "api": "http://drpys.test/api/a",
+                "searchable": True}]})
+        return httpx.Response(200, json={"list": []})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("不存在的片", use_cache=True)
+    assert result["links"] == []
+    assert saved and saved[0][2]["links"] == []
+    assert saved[0][1] == 900

@@ -1,4 +1,5 @@
 """Stream 业务编排：IMDb ID → MetaProvider 元数据 → 网盘搜索 → 匹配 → Stremio Stream。"""
+import asyncio
 import json
 import logging
 import re
@@ -20,6 +21,13 @@ async def fetch_meta(source_id: str, vtype: str, db_path: str | None = None,
         source_id, vtype, db_path, source_kind=source_kind)
 
 log = logging.getLogger(__name__)
+
+# Stremio/Nuvio 的 addon 请求默认约 10 秒超时，超时即显示“未找到流媒体”。
+# drpys 取链在冷启动时可能超过该值，因此最多只等这么多秒就先返回；
+# 同一影片的取链任务在后台共享并继续执行，完成后写入缓存供下次秒回。
+DRPYS_STREAM_DEADLINE = 7.0
+# key -> (task, progress)；progress 在检查通过时被并发追加，供超时前提前返回
+_drpys_inflight: dict[str, tuple[asyncio.Task, list]] = {}
 
 _STATUS_TEXT = {
     "PENDING": "等待执行",
@@ -191,6 +199,45 @@ class StreamService:
                     and settings.get("DRPYS_IN_STREMIO")
                     and settings.get("DRPYS_API_PWD"))
 
+    @staticmethod
+    def _drpys_task_key(meta: VideoMeta, vtype: str,
+                        season: int | None, episode: int | None) -> str:
+        return "|".join(str(value or "") for value in (
+            getattr(meta, "imdb_id", ""), getattr(meta, "title", ""),
+            vtype, season, episode, getattr(meta, "year", "")))
+
+    def _shared_drpys_task(self, meta: VideoMeta, vtype: str,
+                           season: int | None, episode: int | None,
+                           keywords: list, params: dict) -> tuple[asyncio.Task, list]:
+        """同一影片/集的取链任务去重共享，避免重复请求与两次冷启动。
+
+        返回 (task, progress)；progress 会在每条直链通过可达性检查时被追加，
+        客户端超时前可从里面取已确认可播的部分结果。
+        """
+        key = self._drpys_task_key(meta, vtype, season, episode)
+        existing = _drpys_inflight.get(key)
+        if existing is not None and not existing[0].done():
+            return existing
+        progress: list = []
+        task = asyncio.create_task(
+            PlayUrlService(self.db_path).search_many(
+                keywords, progress=progress, **params))
+        _drpys_inflight[key] = (task, progress)
+
+        def _cleanup(finished: asyncio.Task, task_key: str = key) -> None:
+            # 仅当字典里仍是这个任务时才移除，避免旧任务的回调误删后续新任务
+            current = _drpys_inflight.get(task_key)
+            if current is not None and current[0] is finished:
+                _drpys_inflight.pop(task_key, None)
+            if finished.cancelled():
+                return
+            exc = finished.exception()
+            if exc is not None:
+                log.warning("后台 drpys 取链失败：%s", exc)
+
+        task.add_done_callback(_cleanup)
+        return task, progress
+
     async def _with_drpys(self, guidance: list[dict], meta: VideoMeta,
                           vtype: str, season: int | None, episode: int | None,
                           reason: str) -> tuple[list[dict], str]:
@@ -245,28 +292,45 @@ class StreamService:
         # 截断，否则长季/后面几季的剧集会永远取不到。电影维持原配额。
         series = vtype == "series"
         max_links = max(want * 3, 100) if series else want * 3
+        params = dict(
+            limit=min(max(1, int(settings.get("DRPYS_LIMIT"))), 3),
+            max_links=max_links,
+            check=do_check,
+            check_all=do_check,   # 逐条检查，避免同源抽样把 530 误判为通过
+            only_ok=do_check,     # 只放行检查通过的链接（530/403/跳过一律排除）
+            playable_only=True,   # magnet/push 等非 http(s) 源不占 Stremio 配额
+            season=season if series else None,
+            year=meta.year,
+            episode=episode if series else None,
+            ok_limit=want,        # 只检查够用的条数，不为多余结果空等
+        )
+        task, progress = self._shared_drpys_task(meta, vtype, season, episode,
+                                                 keywords[:2], params)
         try:
-            result = await PlayUrlService(self.db_path).search_many(
-                keywords[:2],
-                limit=min(max(1, int(settings.get("DRPYS_LIMIT"))), 3),
-                max_links=max_links,
-                check=do_check,
-                check_all=do_check,   # 逐条检查，避免同源抽样把 530 误判为通过
-                only_ok=do_check,     # 只放行检查通过的链接（530/403/跳过一律排除）
-                playable_only=True,   # magnet/push 等非 http(s) 源不占 Stremio 配额
-                season=season if series else None,
-                year=meta.year,
-                episode=episode if series else None,
-                ok_limit=want,        # 只检查够用的条数，不为多余结果空等
-            )
+            # Stremio 的 addon 请求约 10s 超时，超过就直接显示“未找到流媒体”。
+            # 先最多等 deadline；超时则立刻返回已经验证通过的部分直链，共享任务
+            # 继续在后台跑完并写缓存，再次进入该影片即可秒回。
+            result = await asyncio.wait_for(asyncio.shield(task),
+                                            timeout=DRPYS_STREAM_DEADLINE)
+        except asyncio.TimeoutError:
+            partial = list(progress)
+            log.info("drpys 取链超过 %.1fs，先返回 %d 条已确认直链并后台继续：%s",
+                     DRPYS_STREAM_DEADLINE, len(partial), meta.title)
+            if not partial:
+                return []
+            result = {"links": partial}
         except Exception as exc:
             log.warning("drpys 兜底取链失败：%s", exc)
             return []
         streams: list[dict] = []
+        seen_urls: set[str] = set()
         for link in result.get("links", []):
             url = str(link.get("url") or "")
             if not url.lower().startswith(("http://", "https://")):
                 continue
+            if url in seen_urls:  # 多关键词并发时可能出现相同直链
+                continue
+            seen_urls.add(url)
             check = link.get("check")
             # 双层防御：即使上游只做了抽样检查或缓存命中，也不把失败链接交给播放器
             if do_check and (not isinstance(check, dict) or check.get("ok") is not True):

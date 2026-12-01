@@ -560,7 +560,8 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
                                season: int | None = None,
                                keyword: str | None = None,
                                year: int | None = None,
-                               episode: int | None = None) -> list[DirectPlayLink]:
+                               episode: int | None = None,
+                               concurrency: int = 6) -> list[DirectPlayLink]:
     """解析单个源前 item_limit 个候选，最终最多保留 cap 条直链。
 
     item_limit 限制“进一步抓取多少个搜索结果条目”（如一部剧的多季），
@@ -590,16 +591,28 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
         selected = matched or packs
     if item_limit and item_limit > 0:
         selected = selected[:item_limit]
-    for candidate in selected:
-        try:
-            links.extend(await resolve_links(
-                client, candidate["source"], candidate["api"], candidate["vod_id"],
-                candidate["title"], timeout, cap,
-                candidate["headers"], candidate.get("extend", ""),
-                playable_only=playable_only, episode=episode))
-        except Exception as exc:
-            log.info("%s / %s 取详情失败：%s", candidate["source"],
-                     candidate["title"], exc)
+    if not selected:
+        return []
+    # 候选之间彼此独立（各自一次 detail + 若干 play 请求）。串行解析时一个源
+    # 6 个候选就能累加十几秒，远超 Stremio 的 addon 请求超时；这里改为有界
+    # 并发，保持候选原顺序（gather 保序）以便结果稳定。
+    sem = asyncio.Semaphore(max(1, concurrency))
+
+    async def resolve_one(candidate):
+        async with sem:
+            try:
+                return await resolve_links(
+                    client, candidate["source"], candidate["api"],
+                    candidate["vod_id"], candidate["title"], timeout, cap,
+                    candidate["headers"], candidate.get("extend", ""),
+                    playable_only=playable_only, episode=episode)
+            except Exception as exc:
+                log.info("%s / %s 取详情失败：%s", candidate["source"],
+                         candidate["title"], exc)
+                return []
+
+    for part in await asyncio.gather(*(resolve_one(c) for c in selected)):
+        links.extend(part)
     links = [item for item in links if is_direct_link(item.to_dict())]
     if episode is not None:
         links = [item for item in links
@@ -986,7 +999,7 @@ async def check_links_by_source(client: httpx.AsyncClient, links: list,
 
 async def check_links(client: httpx.AsyncClient, links: list,
                       timeout: float, *, stop_after_ok: int | None = None,
-                      concurrency: int = 8) -> int:
+                      concurrency: int = 8, on_ok=None) -> int:
     """逐条检查每条链接，结果互不共享。
 
     Stremio 兜底只返回少量流（默认 3 条），逐条检查可避免「同源代表链接通过、
@@ -1001,25 +1014,37 @@ async def check_links(client: httpx.AsyncClient, links: list,
         return len(links)
 
     sem = asyncio.Semaphore(max(1, concurrency))
-    batch_size = max(1, concurrency)
 
     async def probe(link):
         async with sem:
             return await check_link(client, link.url, link.headers or {}, timeout,
                                     metadata=False)
 
+    # 按完成顺序收集，凑够 stop_after_ok 条可用链接立即返回，不再等整批慢主机。
+    tasks = {asyncio.create_task(probe(link)): link for link in links}
+    pending = set(tasks)
     checked = 0
     ok_count = 0
-    for start in range(0, len(links), batch_size):
-        batch = links[start:start + batch_size]
-        results = await asyncio.gather(*(probe(link) for link in batch))
-        for link, result in zip(batch, results):
-            link.check = result
-            checked += 1
-            if result.get("ok") is True:
-                ok_count += 1
-        if ok_count >= stop_after_ok:
-            break
+    try:
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                result = task.result()
+                link = tasks[task]
+                link.check = result
+                checked += 1
+                if result.get("ok") is True:
+                    ok_count += 1
+                    if on_ok is not None:
+                        on_ok(link)
+                    if ok_count >= stop_after_ok:
+                        return checked
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     return checked
 
 

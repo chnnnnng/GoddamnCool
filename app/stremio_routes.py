@@ -4,6 +4,8 @@
 播放/搜索/转存，任务按用户隔离；未绑定 Cookie 时不阻断 drpys 直链兜底，
 绑定引导流附在直链之后。
 """
+import asyncio
+import logging
 from urllib.parse import parse_qsl, quote
 
 from fastapi import APIRouter, Request
@@ -16,6 +18,32 @@ from .stream_service import StreamService
 
 router = APIRouter()
 service = StreamService()
+log = logging.getLogger(__name__)
+# 详情页预热取链的后台任务引用（防止被 GC；完成后自动移除）
+_prewarm_tasks: set[asyncio.Task] = set()
+
+
+def _prewarm_streams(vtype: str, meta_id: str, user_id: str) -> None:
+    """Stremio 打开详情后通常会很快请求 stream；提前把 drpys 取链跑起来，
+    让真正的 stream 请求直接命中缓存，避免冷启动超过客户端超时。"""
+    if vtype not in ("movie", "series") or not service._drpys_available():
+        return
+    video_id = meta_id
+    if vtype == "series" and ":" not in meta_id:
+        video_id = f"{meta_id}:1:1"  # 预取第一季第一集
+    task = asyncio.create_task(
+        service.get_streams(vtype, video_id, cookie="", user_id=user_id))
+    _prewarm_tasks.add(task)
+
+    def _done(finished: asyncio.Task) -> None:
+        _prewarm_tasks.discard(finished)
+        if finished.cancelled():
+            return
+        exc = finished.exception()   # 消费异常，避免 "never retrieved" 告警
+        if exc is not None:
+            log.warning("详情页取链预热失败：%s", exc)
+
+    task.add_done_callback(_done)
 
 _TYPE_LABEL = {"movie": "电影", "series": "剧集"}
 
@@ -163,6 +191,8 @@ async def user_meta(stream_token: str, vtype: str, meta_id: str):
     if vtype not in ("movie", "series"):
         return JSONResponse({"meta": {}})
     meta = await meta_service.get_meta(vtype, meta_id)
+    if meta:
+        _prewarm_streams(vtype, meta_id, user["id"])
     return JSONResponse({"meta": meta or {}})
 
 
