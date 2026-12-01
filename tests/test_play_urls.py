@@ -31,6 +31,20 @@ def test_title_normalization_and_caps():
     assert dc.link_caps(1, 3) == [1]
 
 
+def test_strict_title_relevance_and_season_pack():
+    """搜索相关性不能用「包含关键词」，否则衍生剧/推荐位会占满配额。"""
+    assert dc.is_title_relevant("怪奇物语第1季", "怪奇物语", 2016)
+    assert dc.is_title_relevant("怪奇物语 第1季 中文字幕", "怪奇物语", 2016)
+    assert dc.is_title_relevant("Stranger Things S01E01 2016", "Stranger Things", 2016)
+    assert not dc.is_title_relevant("怪奇物语：1985故事集", "怪奇物语", 2016)
+    assert not dc.is_title_relevant("怪奇物语，1985故事集", "怪奇物语", 2016)
+    assert not dc.is_title_relevant("暗黑第1季 [怪奇物语]", "怪奇物语", 2016)
+    assert not dc.is_title_relevant("复仇者联盟1", "复仇者联盟5")
+    assert dc.is_season_pack("风骚律师 1-6季", "风骚律师")
+    assert dc.is_season_pack("风骚律师 全六季", "风骚律师")
+    assert not dc.is_season_pack("怪奇物语：1985故事集", "怪奇物语")
+
+
 def test_extract_api_meta_ignores_release_date_as_quality():
     meta = dc.extract_api_meta(
         {"vod_remarks": "1968-04-02(华盛顿首映),1968-05-12(英国)",
@@ -69,7 +83,7 @@ def service_env(tmp_path, monkeypatch):
         "DRPYS_TIMEOUT": 5.0, "DRPYS_LIMIT": 2, "DRPYS_MAX_LINKS": 4,
         "DRPYS_WORKERS": 2, "DRPYS_MAX_SITES": 0,
         "DRPYS_CHECK_TIMEOUT": 2.0, "DRPYS_STREAM_LINKS": 2,
-        "DRPYS_SOURCE_ITEM_LIMIT": 6,
+        "DRPYS_SOURCE_ITEM_LIMIT": 6, "DRPYS_SUB": "you",
     })
     return path
 
@@ -178,6 +192,27 @@ async def test_playable_only_skips_non_http_sources(service_env):
 
 
 @pytest.mark.asyncio
+async def test_config_fetch_uses_default_sub_and_explicit_override(service_env):
+    """搜索拉取 drpys /config 时默认带 sub=you；调用方显式 subs 时以请求为准。"""
+    config_params: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/config":
+            config_params.append(dict(request.url.params))
+        return _drpys_handler(request)
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    await svc.search("庆余年", limit=1, max_links=1)
+    assert config_params[-1].get("sub") == "you"
+
+    await svc.search("庆余年", subs=["all"], limit=1, max_links=1)
+    assert config_params[-1].get("sub") == "all"
+
+
+@pytest.mark.asyncio
 async def test_source_item_limit_is_independent_of_source_limit(service_env):
     """一个源命中多季时，只抓前 source_item_limit 条；DRPYS_LIMIT 不再压缩它。"""
     detail_ids: list[str] = []
@@ -214,6 +249,140 @@ async def test_source_item_limit_is_independent_of_source_limit(service_env):
     await svc.search("庆余年", limit=2, source_item_limit=6,
                      max_links=4, use_cache=False)
     assert len(detail_ids) == 6          # 放宽 DRPYS_LIMIT 不改变单源抓取条目数
+
+
+@pytest.mark.asyncio
+async def test_season_filter_skips_other_shows_and_falls_back_to_pack(service_env):
+    """按季取链：只抓片名匹配的关键词同季条目，避免同季无关剧集混入；
+    源里没有明确季号时回退到“1-6季”这类合集条目。"""
+    detail_ids: list[str] = []
+    titles = {"s3": "风骚律师 第三季", "other": "皇家律师 第三季",
+              "pack": "风骚律师 1-6季"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "源A", "api": "http://drpys.test/api/a", "searchable": True},
+                {"name": "源B", "api": "http://drpys.test/api/b", "searchable": True}]})
+        if "play" in params:
+            return httpx.Response(200, json={
+                "url": f"https://media.test/{params['play']}.mp4", "parse": 0})
+        if params.get("ac") == "detail":
+            vod_id = params["ids"]
+            detail_ids.append(vod_id)
+            return httpx.Response(200, json={"list": [{
+                "vod_name": titles[vod_id], "vod_play_from": "线路1",
+                "vod_play_url": f"第1集${vod_id}"}]})
+        if request.url.path.endswith("/b"):
+            return httpx.Response(200, json={"list": [
+                {"vod_id": "other", "vod_name": "皇家律师 第三季"}]})
+        return httpx.Response(200, json={"list": [
+            {"vod_id": "other", "vod_name": "皇家律师 第三季"},
+            {"vod_id": "pack", "vod_name": "风骚律师 1-6季"},
+            {"vod_id": "s3", "vod_name": "风骚律师 第三季"},
+        ]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    third = await svc.search("风骚律师", limit=2, max_links=4,
+                             season=3, use_cache=False)
+    assert detail_ids == ["s3"]              # 同季的《皇家律师》不抓
+    assert third["sources"] == ["源A"]       # 只有无关剧的源直接跳过
+    assert third["links"][0]["title"] == "风骚律师 第三季"
+
+    detail_ids.clear()
+    fourth = await svc.search("风骚律师", limit=1, max_links=4,
+                              season=4, use_cache=False)
+    assert detail_ids == ["pack"]            # 没有第 4 季条目 → 合集兜底
+    assert fourth["links"][0]["title"] == "风骚律师 1-6季"
+
+
+@pytest.mark.asyncio
+async def test_strict_search_drops_spinoff_news_and_wrong_show(service_env):
+    """怪奇物语回归：第 1 季只返回本剧真正条目，衍生剧/推荐位不得占源名额。"""
+    detail_ids: list[str] = []
+    play_ids: list[str] = []
+    titles = {
+        "s1": "怪奇物语第1季",
+        "spin": "怪奇物语：1985故事集",
+        "dark": "暗黑第1季 [怪奇物语]",
+        "news": "[中国电影报道]《怪奇物语》幕后特辑",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "小苹果", "api": "http://drpys.test/api/a", "searchable": True},
+                {"name": "毒舌影视", "api": "http://drpys.test/api/b", "searchable": True},
+            ]})
+        if "play" in params:
+            play_ids.append(params["play"])
+            return httpx.Response(200, json={
+                "url": f"https://media.test/{params['play']}.mp4", "parse": 0})
+        if params.get("ac") == "detail":
+            vod_id = params["ids"]
+            detail_ids.append(vod_id)
+            plays = "01$s1#02$s1e2" if vod_id == "s1" else f"01${vod_id}"
+            return httpx.Response(200, json={"list": [{
+                "vod_name": titles[vod_id], "vod_play_from": "线路1",
+                "vod_play_url": plays}]})
+        if request.url.path.endswith("/b"):
+            items = [{"vod_id": "spin", "vod_name": titles["spin"]},
+                     {"vod_id": "news", "vod_name": titles["news"]}]
+        else:
+            items = [{"vod_id": "dark", "vod_name": titles["dark"]},
+                     {"vod_id": "spin", "vod_name": titles["spin"]},
+                     {"vod_id": "s1", "vod_name": titles["s1"]}]
+        return httpx.Response(200, json={"list": items})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("怪奇物语", limit=2, max_links=10, check=False,
+                              season=1, year=2016, use_cache=False)
+    assert detail_ids == ["s1"]
+    assert result["sources"] == ["小苹果"]
+    assert [link["title"] for link in result["links"]] == [
+        "怪奇物语第1季", "怪奇物语第1季"]
+
+    detail_ids.clear()
+    play_ids.clear()
+    episode_two = await svc.search("怪奇物语", limit=2, max_links=10, check=False,
+                                   season=1, year=2016, episode=2, use_cache=False)
+    assert detail_ids == ["s1"]
+    assert play_ids == ["s1e2"]      # 非目标集不发起播放解析请求
+    assert [link["play_title"] for link in episode_two["links"]] == ["02"]
+
+
+@pytest.mark.asyncio
+async def test_check_links_stops_after_enough_ok(monkeypatch):
+    """凑够 Stremio 需要的条数就不再逐条探测，未检查的链接留给 only_ok 过滤。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    checked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        checked.append(request.url.path)
+        return httpx.Response(206 if "ok" in request.url.path else 530)
+
+    links = [DirectPlayLink(source="源A",
+                            url=("https://media.test/ok.mp4" if i == 0
+                                 else f"https://media.test/bad{i}.mp4"))
+             for i in range(10)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        count = await dc.check_links(check_client, links, 2.0, stop_after_ok=1)
+    assert count == 8                 # 第一批并发检查完即达标退出
+    assert links[0].check["ok"] is True
+    assert links[7].check is not None
+    assert links[8].check is None and links[9].check is None
 
 
 @pytest.mark.asyncio
@@ -526,7 +695,7 @@ async def test_stremio_fallback_shows_movie_name_and_metadata(service_env, monke
         "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 3,
         "DRPYS_CHECK": True}))
     links = [{
-        "source": "源A", "title": "误匹配的乱世佳人", "play_title": "第1集",
+        "source": "源A", "title": "奥德赛 2024", "play_title": "第1集",
         "play_from": "线路1", "url": "https://media.test/1.mp4", "headers": {},
         "meta": {"quality": "1080P", "year": "2024"},
         "check": {"ok": True, "status": 206,
@@ -536,15 +705,36 @@ async def test_stremio_fallback_shows_movie_name_and_metadata(service_env, monke
     meta = VideoMeta({"name": "奥德赛", "name_zh": "奥德赛", "type": "movie"})
     stream = (await ss.StreamService(db_path=service_env)._drpys_streams(
         meta, "movie", None, None))[0]
-    assert stream["title"] == "误匹配的乱世佳人 · 第1集"
+    assert stream["title"] == "奥德赛 2024 · 第1集"
     desc = stream["description"]
-    assert "影片：误匹配的乱世佳人" in desc
+    assert "影片：奥德赛 2024" in desc
     assert "TMDB：奥德赛" in desc
     assert "分集：第1集" in desc
     assert "线路：线路1" in desc
     assert "可达性" not in desc  # 检查状态只用于过滤，不向用户展示
     assert "时长：2:02:00" in desc and "大小：5.0GB" in desc
     assert "清晰度/备注：1080P" in desc and "年份：2024" in desc
+
+
+@pytest.mark.asyncio
+async def test_stream_rejects_wrong_show_even_if_cached_and_checked(
+        service_env, monkeypatch):
+    """Stremio 最后一道防线：缓存里是衍生剧也不能把它交给播放器。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 3,
+        "DRPYS_CHECK": True}))
+    links = [{
+        "source": "毒舌影视", "title": "怪奇物语：1985故事集",
+        "play_title": "第1集", "url": "https://media.test/1.mp4", "headers": {},
+        "check": {"ok": True, "status": 200, "meta": {}},
+    }]
+    monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
+    meta = VideoMeta({"name": "怪奇物语", "name_zh": "怪奇物语",
+                      "name_en": "Stranger Things", "type": "series"})
+    streams = await ss.StreamService(db_path=service_env)._drpys_streams(
+        meta, "series", 1, 1)
+    assert streams == []
 
 
 def test_format_label_is_human_readable():

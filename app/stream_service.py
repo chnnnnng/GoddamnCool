@@ -10,7 +10,7 @@ from .meta.base import VideoMeta
 from .matcher import MovieMatcher, episode_of, parse
 from .providers.base import CloudDriveProvider, CloudFile, ProviderAuthError, ProviderError
 from .providers.quark import QuarkDriveProvider
-from .play_urls.client import format_label
+from .play_urls.client import format_label, is_title_relevant
 from .play_urls.service import PlayUrlService
 
 # ---------- 向后兼容：模块级 fetch_meta 包装（测试 monkeypatch 依赖此符号） ----------
@@ -216,6 +216,17 @@ class StreamService:
                 return False
         return True
 
+    @staticmethod
+    def _drpys_title_matches(link: dict, meta: VideoMeta) -> bool:
+        """最后一道片名校验：即使命中旧缓存/上游换条目，也不播错剧。"""
+        movie = str(link.get("title") or "")
+        if not movie:
+            return False
+        names = [getattr(meta, "name_zh", None), getattr(meta, "title", None),
+                 getattr(meta, "name_en", None)]
+        return any(is_title_relevant(movie, str(name), meta.year)
+                   for name in names if name)
+
     async def _drpys_streams(self, meta: VideoMeta, vtype: str,
                              season: int | None, episode: int | None) -> list[dict]:
         """用 TMDB 双语名取直链并转换为 Stremio Stream。"""
@@ -230,15 +241,23 @@ class StreamService:
                 keywords.append(value)
         want = max(1, int(settings.get("DRPYS_STREAM_LINKS")))
         do_check = bool(settings.get("DRPYS_CHECK"))
+        # 剧集按季过滤后，一个季可能仍有 10~20+ 集；不能再按“每源 15 条”
+        # 截断，否则长季/后面几季的剧集会永远取不到。电影维持原配额。
+        series = vtype == "series"
+        max_links = max(want * 3, 100) if series else want * 3
         try:
             result = await PlayUrlService(self.db_path).search_many(
                 keywords[:2],
                 limit=min(max(1, int(settings.get("DRPYS_LIMIT"))), 3),
-                max_links=want * 3,
+                max_links=max_links,
                 check=do_check,
                 check_all=do_check,   # 逐条检查，避免同源抽样把 530 误判为通过
                 only_ok=do_check,     # 只放行检查通过的链接（530/403/跳过一律排除）
                 playable_only=True,   # magnet/push 等非 http(s) 源不占 Stremio 配额
+                season=season if series else None,
+                year=meta.year,
+                episode=episode if series else None,
+                ok_limit=want,        # 只检查够用的条数，不为多余结果空等
             )
         except Exception as exc:
             log.warning("drpys 兜底取链失败：%s", exc)
@@ -251,6 +270,8 @@ class StreamService:
             check = link.get("check")
             # 双层防御：即使上游只做了抽样检查或缓存命中，也不把失败链接交给播放器
             if do_check and (not isinstance(check, dict) or check.get("ok") is not True):
+                continue
+            if not self._drpys_title_matches(link, meta):
                 continue
             if vtype == "series" and not self._drpys_episode_match(
                     link, season, episode):

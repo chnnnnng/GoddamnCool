@@ -104,6 +104,8 @@ DRPYS_BASE_URL: str = os.environ.get("DRPYS_BASE_URL", "http://127.0.0.1:5757").
 DRPYS_API_PWD: str = os.environ.get("DRPYS_API_PWD", "")
 DRPYS_ADMIN_USER: str = os.environ.get("DRPYS_ADMIN_USER", "admin")
 DRPYS_ADMIN_PASS: str = os.environ.get("DRPYS_ADMIN_PASS", "")
+# /config 默认订阅码；留空表示不带 sub 参数
+DRPYS_SUB: str = os.environ.get("DRPYS_SUB", "you")
 DRPYS_MAX_SITES: int = int(os.environ.get("DRPYS_MAX_SITES", "30"))
 DRPYS_WORKERS: int = int(os.environ.get("DRPYS_WORKERS", "8"))
 DRPYS_TIMEOUT: float = float(os.environ.get("DRPYS_TIMEOUT", "20"))

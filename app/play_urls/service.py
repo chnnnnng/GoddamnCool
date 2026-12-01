@@ -123,13 +123,20 @@ class PlayUrlService:
                      check: bool | None = None, only_ok: bool = False,
                      check_all: bool = False, timeout: float | None = None,
                      max_sites: int | None = None, workers: int | None = None,
-                     use_cache: bool = True,
-                     playable_only: bool = False) -> dict:
+                     use_cache: bool = True, playable_only: bool = False,
+                     season: int | None = None, year: int | None = None,
+                     episode: int | None = None,
+                     ok_limit: int | None = None) -> dict:
         """按一个关键词取直链。
 
         limit 只限制有效源数量；source_item_limit 单独限制单源进一步抓取的
         搜索命中条目数（例如一部剧的不同季）。playable_only 只给 Stremio
         兜底用：排除 magnet/push 等播放器用不了的链接，且这类源不算有效源。
+        season 用于剧集：只抓标题季号与目标季一致的搜索条目，避免第 1 季的
+        十几集先把链接配额吃满，导致后续季永远取不到。year 用于排除同前缀
+        衍生剧（如《怪奇物语：1985故事集》）。episode 只保留当前集链接，
+        避免为整季几十条用不到的链接做检查。ok_limit 只检查到凑够指定条数
+        可用链接，避免 Stremio 为用不到的结果空等。
 
         返回 {"keyword", "links", "sources", "errors", "checked_sources"}；
         links 为可直接播放的 dict（含 headers / check）。
@@ -156,13 +163,20 @@ class PlayUrlService:
 
         source_keys = dc.parse_sources(_as_list(sources))
         sub_codes = dc.parse_subs(_as_list(subs))
+        if not sub_codes:
+            # 未显式指定订阅码时，统一使用配置的默认订阅码请求 drpys /config。
+            default_sub = str(settings.get("DRPYS_SUB") or "").strip()
+            sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v5：单源抓取条目数从 DRPYS_LIMIT 解耦，旧缓存的抓取范围不同
-        cache_key = (f"drpys:v5:{normalized_keyword}"
+        # v9：严格片名/年份/集数过滤，缓存按季、集、年份和达标数量隔离；
+        # 旧缓存里混入了衍生剧或整季链接，必须整体失效。
+        cache_key = (f"drpys:v9:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
-                     f"|p{int(playable_only)}")
+                     f"|p{int(playable_only)}|s{season if season is not None else ''}"
+                     f"|e{episode if episode is not None else ''}"
+                     f"|y{year or ''}|k{ok_limit or 0}")
         if use_cache and ttl > 0:
             cached = db.get_cache(self.db_path, cache_key)
             if isinstance(cached, dict):
@@ -228,7 +242,8 @@ class PlayUrlService:
                                 source_links = await dc.collect_source_links(
                                     client, candidates, timeout, cap,
                                     item_limit=source_item_limit,
-                                    playable_only=playable_only)
+                                    playable_only=playable_only, season=season,
+                                    keyword=keyword, year=year, episode=episode)
                                 if not source_links:
                                     continue
                                 success_sources.append(name)
@@ -256,7 +271,8 @@ class PlayUrlService:
                         if check_all:
                             # Stremio 兜底：少量流逐条检查，绝不让同源的另一条坏链漏过
                             result["checked_sources"] = await dc.check_links(
-                                check_client, check_items, check_timeout)
+                                check_client, check_items, check_timeout,
+                                stop_after_ok=ok_limit)
                         else:
                             result["checked_sources"] = await dc.check_links_by_source(
                                 check_client, check_items, check_timeout)
@@ -290,15 +306,20 @@ class PlayUrlService:
                 unique.append(kw)
         max_links = int(kwargs.pop("max_links", None) or settings.get("DRPYS_MAX_LINKS"))
         limit = int(kwargs.pop("limit", None) or settings.get("DRPYS_LIMIT"))
+        ok_limit = kwargs.pop("ok_limit", None)
         merged = {"keyword": unique[0] if unique else "",
                   "links": [], "sources": [], "errors": [], "checked_sources": 0}
         seen_urls: set = set()
         for kw in unique[:3]:
             if len(merged["links"]) >= max_links or len(merged["sources"]) >= limit:
                 break
+            if ok_limit and len(merged["links"]) >= ok_limit:
+                break
             part = await self.search(
                 kw, max_links=max_links - len(merged["links"]),
-                limit=max(1, limit - len(merged["sources"])), **kwargs)
+                limit=max(1, limit - len(merged["sources"])),
+                ok_limit=(max(0, ok_limit - len(merged["links"]))
+                          if ok_limit else None), **kwargs)
             for link in part["links"]:
                 if link.get("url") in seen_urls:
                     continue

@@ -16,6 +16,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 
 import httpx
 
+from ..name_parser import parser as name_parser
 from .models import DirectPlayLink
 
 log = logging.getLogger(__name__)
@@ -296,6 +297,71 @@ def title_score(title: str, keyword: str) -> int:
     return 3
 
 
+# drpys 搜索会把「包含关键词」的一切条目都返回：衍生剧、新闻、同季别的剧、
+# 甚至把关键词塞在方括号里的推荐位。title_score 只适合排序，不能当相关性判断。
+_BRACKET_SEGMENT_RE = re.compile(r"[【\[(（]([^】\])）)]{1,80})[】\])）]")
+# 片名之后的合法尾巴：季/集标记、年份、清晰度/编码/字幕等规格词。
+# 注意归一化后标点已去除（如 web-dl → webdl、ddp5.1 → ddp51）。
+_ALLOWED_SUFFIX_RE = re.compile(
+    r"(?:第?\d+(?:[-~至]\d+)?季|全(?:[一二两三四五六七八九十]+|\d*?)季|"
+    r"第?\d+部|第\d+集|"
+    r"(?:s|season)\d+(?:e\d+)?|e\d+|ep\d+|\d+x\d+|"
+    r"(?:19|20)\d{2}|\d{3,4}p|4k|hdr\d*|dovi?|\d+bit|60fps|120fps|"
+    r"webdl|webrip|bluray|remux|bdrip|hdtv|dvdrip|"
+    r"x26[45]|h26[45]|hevc|avc|av1|xvid|"
+    r"ddp?\d*|dd\d*|truehd|atmos|dts\d*|aac|ac3|flac|opus|"
+    r"chseng|chs|cht|中文字幕|中英双字|中英字幕|双语字幕|中字|简中|繁中|"
+    r"国语|粤语|内嵌|完整版|全集|合集)",
+    re.IGNORECASE)
+# 只有真正的多季合集才允许在没有明确目标季时兜底。
+_PACK_RANGE_RE = re.compile(
+    r"(?:\d+\s*[-~至]\s*\d+\s*季|第?\d+\s*[-~至]\s*\d+\s*季|"
+    r"s\d+\s*[-~]\s*s?\d+|全(?:[一二两三四五六七八九十]+|\d+)?季|全季)")
+
+
+def _base_title(title: str) -> str:
+    """去掉方括号推荐位后的主标题；如「暗黑第1季 [怪奇物语]」只留「暗黑第1季」。"""
+    return _BRACKET_SEGMENT_RE.sub(" ", str(title or ""))
+
+
+def is_title_relevant(title: str, keyword: str, year: int | None = None) -> bool:
+    """严格判断片名是否就是目标影片：主标题必须以关键词开头，且尾巴只能是规格词。
+
+    与 title_score 的区别：这里不接受「暗黑第1季 [怪奇物语]」这类把关键词塞在
+    方括号里的推荐位，也不接受「怪奇物语：1985故事集」这类同前缀衍生剧。
+    year 非空时，标题里自带的其它年份也直接否决（1985 ≠ 2016）。
+    """
+    word = normalize_title(keyword)
+    if not word:
+        return True
+    text = normalize_title(_base_title(title))
+    if not text:
+        return False
+    if text != word and not text.startswith(word):
+        return False
+    if year is not None:
+        parsed_year = name_parser.parse(str(title or "")).year
+        if parsed_year and parsed_year != year:
+            return False
+    suffix = text[len(word):]
+    while suffix:
+        cleaned = _ALLOWED_SUFFIX_RE.sub("", suffix)
+        if cleaned == suffix:
+            break
+        suffix = cleaned
+    # 残留中文/数字说明出现了正片以外的实词（故事集、预告、第2部等）
+    return not re.search(r"[\u4e00-\u9fff0-9]", suffix)
+
+
+def is_season_pack(title: str, keyword: str,
+                   year: int | None = None) -> bool:
+    """是否目标剧集的多季合集（如「风骚律师 1-6季」「全六季」）。"""
+    if not is_title_relevant(title, keyword, year):
+        return False
+    raw = unicodedata.normalize("NFKC", str(title or "")).lower()
+    return bool(_PACK_RANGE_RE.search(_base_title(raw)))
+
+
 def candidate_sort_key(title: str, keyword: str) -> tuple:
     """评分优先，其次归一化字符串相似度，最后短标题优先。"""
     from difflib import SequenceMatcher
@@ -404,8 +470,12 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
                         vod_id: str, title: str, timeout: float, max_links: int,
                         search_headers: dict | None = None,
                         extend: str = "",
-                        playable_only: bool = False) -> list[DirectPlayLink]:
-    """取详情并把每个播放项换成真实直链。"""
+                        playable_only: bool = False,
+                        episode: int | None = None) -> list[DirectPlayLink]:
+    """取详情并把每个播放项换成真实直链。
+
+    episode 非空时只解析当前集，避免为一整季的其它集发几十个播放请求。
+    """
     detail = await http_json(client, api_url(api, extend, ac="detail", ids=vod_id),
                              timeout=timeout)
     if not isinstance(detail, dict):
@@ -416,6 +486,9 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
     for flag, play_title, play_id in parse_play_items(vod):
         if len(results) >= max_links:
             break
+        if episode is not None \
+                and name_parser.parse(str(play_title or "")).episode != episode:
+            continue
         try:
             played = await http_json(client, api_url(api, extend, flag=flag,
                                                      play=play_id), timeout=timeout)
@@ -475,29 +548,63 @@ def build_source_candidates(items: list, keyword: str, source_name: str,
                   key=lambda value: candidate_sort_key(value["title"], keyword))
 
 
+def _candidate_season(candidate: dict) -> int | None:
+    """从搜索结果标题里解析季号（如“风骚律师 第三季” → 3）。"""
+    return name_parser.parse(str(candidate.get("title") or "")).season
+
+
 async def collect_source_links(client: httpx.AsyncClient, candidates: list,
                                timeout: float, cap: int,
                                item_limit: int | None = None,
-                               playable_only: bool = False) -> list[DirectPlayLink]:
+                               playable_only: bool = False,
+                               season: int | None = None,
+                               keyword: str | None = None,
+                               year: int | None = None,
+                               episode: int | None = None) -> list[DirectPlayLink]:
     """解析单个源前 item_limit 个候选，最终最多保留 cap 条直链。
 
     item_limit 限制“进一步抓取多少个搜索结果条目”（如一部剧的多季），
-    与 DRPYS_LIMIT（有效源数量）无关。cap 只约束最终输出条数，不再提前
-    中断候选遍历，避免链接配额把后面几季一起跳过。
+    与 DRPYS_LIMIT（有效源数量）无关。cap 只约束最终输出条数。
+
+    keyword 非空时先做严格片名校验：drpys 搜索返回的是「包含关键词」的条目，
+    会把《怪奇物语：1985故事集》《暗黑第1季 [怪奇物语]》甚至新闻联播混进来。
+    只有主标题就是目标片名（可带季/集/年份/规格后缀）的候选才继续抓取。
+
+    season 非空时再按季号过滤：没有目标季时只回退到真正的多季合集
+    （如「1-6季」「全六季」），不再把无季号的衍生剧当合集抓。
+    episode 非空时只保留当前集，避免检查/缓存整季几十条用不到的链接。
     """
     links: list[DirectPlayLink] = []
-    selected = candidates[:item_limit] if item_limit and item_limit > 0 else candidates
+    selected = candidates
+    if keyword:
+        selected = [candidate for candidate in selected
+                    if is_title_relevant(str(candidate.get("title") or ""),
+                                         keyword, year)]
+    if season is not None:
+        tagged = [(candidate, _candidate_season(candidate)) for candidate in selected]
+        matched = [candidate for candidate, value in tagged if value == season]
+        packs = [candidate for candidate, value in tagged
+                 if value is None and keyword
+                 and is_season_pack(str(candidate.get("title") or ""),
+                                    keyword, year)]
+        selected = matched or packs
+    if item_limit and item_limit > 0:
+        selected = selected[:item_limit]
     for candidate in selected:
         try:
             links.extend(await resolve_links(
                 client, candidate["source"], candidate["api"], candidate["vod_id"],
                 candidate["title"], timeout, cap,
                 candidate["headers"], candidate.get("extend", ""),
-                playable_only=playable_only))
+                playable_only=playable_only, episode=episode))
         except Exception as exc:
             log.info("%s / %s 取详情失败：%s", candidate["source"],
                      candidate["title"], exc)
-    return [item for item in links if is_direct_link(item.to_dict())][:cap]
+    links = [item for item in links if is_direct_link(item.to_dict())]
+    if episode is not None:
+        links = [item for item in links
+                 if name_parser.parse(str(item.play_title or "")).episode == episode]
+    return links[:cap]
 
 
 # ---------- 可达性检查 ----------
@@ -755,7 +862,8 @@ async def _probe_mp4_tail(client: httpx.AsyncClient, url: str, headers: dict,
 
 
 async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
-                     timeout: float, started: float) -> dict:
+                     timeout: float, started: float,
+                     metadata: bool = True) -> dict:
     """HEAD → GET 探测，并尽力收集时长/大小/格式；不跟随重定向，4xx 保留真实状态。"""
     last_error, last_status = "未知错误", None
     meta: dict = {}
@@ -774,7 +882,8 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                     meta.update(_meta_from_headers(
                         resp.headers, status, include_size=not is_playlist))
                     head_ok_status = status
-                    if not (is_playlist or is_mp4):
+                    if not metadata or not (is_playlist or is_mp4):
+                        # Stremio 只需判断可达；跳过 GET/分片探测，省几秒等待
                         return {"ok": True, "status": status, "error": None,
                                 "meta": meta,
                                 "ms": int((time.monotonic() - started) * 1000)}
@@ -836,8 +945,11 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
 
 
 async def check_link(client: httpx.AsyncClient, url: str, headers: dict,
-                     timeout: float) -> dict:
-    """轻量可达性检查；Emby 403 且带鉴权头时去掉 api_key 重试。"""
+                     timeout: float, metadata: bool = True) -> dict:
+    """轻量可达性检查；Emby 403 且带鉴权头时去掉 api_key 重试。
+
+    metadata=False 时 HEAD 通过即返回，不给 Stremio 兜底增加无用的元数据请求。
+    """
     if not isinstance(url, str) or not await _is_public_http_url(url):
         return {"ok": None, "status": None, "error": "非公网 HTTP(S) 链接，跳过",
                 "meta": {}, "ms": None}
@@ -845,14 +957,15 @@ async def check_link(client: httpx.AsyncClient, url: str, headers: dict,
     request_headers = {"User-Agent": "GoddamnCool-play-finder/1.0",
                        "Range": "bytes=0-1023"}
     request_headers.update(headers or {})
-    result = await _probe_url(client, url, request_headers, timeout, started)
+    result = await _probe_url(client, url, request_headers, timeout, started,
+                              metadata=metadata)
     if result.get("status") == 403 and _has_emby_token(headers):
         retry_url = _strip_query_param(url, "api_key")
         if retry_url != url:
             log.info("api_key 疑似被拦截，改用 Emby 请求头鉴权重试：%s",
                      safe_url(retry_url))
             retried = await _probe_url(client, retry_url, request_headers,
-                                       timeout, started)
+                                       timeout, started, metadata=metadata)
             if retried.get("ok"):
                 return retried
     return result
@@ -872,15 +985,42 @@ async def check_links_by_source(client: httpx.AsyncClient, links: list,
 
 
 async def check_links(client: httpx.AsyncClient, links: list,
-                      timeout: float) -> int:
+                      timeout: float, *, stop_after_ok: int | None = None,
+                      concurrency: int = 8) -> int:
     """逐条检查每条链接，结果互不共享。
 
     Stremio 兜底只返回少量流（默认 3 条），逐条检查可避免「同源代表链接通过、
     实际返回的另一条却是 530」这种漏网；API 仍走抽样检查以保持脚本语义。
+
+    stop_after_ok 用于 Stremio：凑够需要的可用条数就停，未检查的链接保持
+    check=None，会被 only_ok 过滤掉，避免为了用不到的几十条再等几十秒。
     """
-    for link in links:
-        link.check = await check_link(client, link.url, link.headers or {}, timeout)
-    return len(links)
+    if not stop_after_ok or stop_after_ok <= 0:
+        for link in links:
+            link.check = await check_link(client, link.url, link.headers or {}, timeout)
+        return len(links)
+
+    sem = asyncio.Semaphore(max(1, concurrency))
+    batch_size = max(1, concurrency)
+
+    async def probe(link):
+        async with sem:
+            return await check_link(client, link.url, link.headers or {}, timeout,
+                                    metadata=False)
+
+    checked = 0
+    ok_count = 0
+    for start in range(0, len(links), batch_size):
+        batch = links[start:start + batch_size]
+        results = await asyncio.gather(*(probe(link) for link in batch))
+        for link, result in zip(batch, results):
+            link.check = result
+            checked += 1
+            if result.get("ok") is True:
+                ok_count += 1
+        if ok_count >= stop_after_ok:
+            break
+    return checked
 
 
 async def report_source_usage(client: httpx.AsyncClient, host: str, sources,

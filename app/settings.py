@@ -41,6 +41,7 @@ EDITABLE: dict[str, type] = {
     "DRPYS_API_PWD": str,                # drpys API 密码（服务端专用，回显打码）
     "DRPYS_ADMIN_USER": str,             # drpys 管理用户名（源可用度上报用）
     "DRPYS_ADMIN_PASS": str,             # drpys 管理密码（回显打码）
+    "DRPYS_SUB": str,                    # /config 默认订阅码（如 you）
     "DRPYS_MAX_SITES": int,              # 不指定源时最多搜索多少个源（0=全部）
     "DRPYS_WORKERS": int,                # 并发搜索线程/协程数
     "DRPYS_TIMEOUT": float,              # 单次请求超时秒数
@@ -61,7 +62,7 @@ _ALLOW_EMPTY = {"TRANSFER_DIR", "PANSOU_BASE_URL",
                 "ADDON_DESCRIPTION", "ADDON_ICON",
                 "LLM_API_BASE", "LLM_API_KEY", "LLM_MODEL",
                  "DRPYS_BASE_URL", "DRPYS_API_PWD",
-                 "DRPYS_ADMIN_USER", "DRPYS_ADMIN_PASS"}
+                 "DRPYS_ADMIN_USER", "DRPYS_ADMIN_PASS", "DRPYS_SUB"}
 
 # 管理页展示用中文说明
 SETTINGS_META: dict[str, str] = {
@@ -96,6 +97,7 @@ SETTINGS_META: dict[str, str] = {
     "DRPYS_API_PWD": "drpys API 密码（服务端专用，保存后回显打码；留空则整个直链能力禁用）",
     "DRPYS_ADMIN_USER": "drpys 管理用户名（仅用于上报源可用度）",
     "DRPYS_ADMIN_PASS": "drpys 管理密码（仅用于上报源可用度，回显打码）",
+    "DRPYS_SUB": "drpys /config 默认订阅码（默认 you；留空则不带 sub 参数，API 显式传 subs 时以请求为准）",
     "DRPYS_MAX_SITES": "最多搜索多少个 drpys 源（0 表示全部）",
     "DRPYS_WORKERS": "drpys 搜索并发数",
     "DRPYS_TIMEOUT": "drpys 单次请求超时秒数",
