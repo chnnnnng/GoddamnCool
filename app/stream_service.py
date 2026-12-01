@@ -12,7 +12,7 @@ from .meta import get_meta_provider
 from .meta.base import VideoMeta
 from .name_parser import parser as name_parser
 from .play_urls.client import format_label, is_playable_url, is_title_relevant
-from .play_urls.service import PlayUrlService
+from .play_urls.service import PlayUrlService, sort_links
 
 log = logging.getLogger(__name__)
 
@@ -209,7 +209,9 @@ class StreamService:
             result = await asyncio.wait_for(asyncio.shield(task),
                                             timeout=DRPYS_STREAM_DEADLINE)
         except asyncio.TimeoutError:
-            partial = list(progress)
+            # 超时前拿到的链接是并发完成的先后顺序，先按同样的质量规则排序，
+            # 避免 Stremio 冷启动时把低画质/重复线路排在最前面。
+            partial = sort_links(list(progress), keywords[:2])
             log.info("drpys 取链超过 %.1fs，先返回 %d 条已确认直链并后台继续：%s",
                      DRPYS_STREAM_DEADLINE, len(partial), meta.title)
             if not partial:
