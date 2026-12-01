@@ -125,4 +125,7 @@ def test_me_quota_includes_total(tmp_db, patched_search):
     assert q["transfer"]["used"] == 1 and q["transfer"]["total"] == 1
     assert q["search"]["unlimited"] is False
     assert q["play"]["used"] == 0 and q["play"]["total"] == 0  # 播放仅统计
+    assert q["stremio_search"]["used"] == 0
+    assert q["stremio_search"]["limit"] == 50
+    assert q["stremio_search"]["unlimited"] is False
 

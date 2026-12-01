@@ -18,6 +18,7 @@ EDITABLE: dict[str, type] = {
     "LITE_DAILY_SEARCH_LIMIT": int, # Lite 用户每日搜索次数上限
     "LITE_DAILY_TRANSFER_LIMIT": int,  # Lite 用户每日转存次数上限
     "LITE_DAILY_STREAMING_LIMIT": int, # Lite 用户每日 Stremio 在线播放次数上限
+    "LITE_DAILY_STREMIO_SEARCH_LIMIT": int,  # Lite 用户每日 Stremio 目录搜索次数上限
     "SEARCH_LIMIT": int,            # 单次搜索返回候选数上限
     "INSPECT_TOP_N": int,           # 普通链：TOP N alive 候选做 inspect_share（规格排序前的匹配度排序上取）
     "MIN_VIDEO_SIZE_H": float,      # 普通链：小于此 GB 数的候选归"存疑"档（0 关闭）
@@ -80,6 +81,7 @@ SETTINGS_META: dict[str, str] = {
     "LITE_DAILY_SEARCH_LIMIT": "Lite 用户每日搜索次数上限（Pro 不限）",
     "LITE_DAILY_TRANSFER_LIMIT": "Lite 用户每日转存次数上限（Pro 不限）",
     "LITE_DAILY_STREAMING_LIMIT": "Lite 用户每日 Stremio 在线播放次数上限（Pro 不限）",
+    "LITE_DAILY_STREMIO_SEARCH_LIMIT": "Lite 用户每日 Stremio 目录搜索次数上限（Pro 不限）",
     "SEARCH_LIMIT": "单次搜索返回的候选数量上限",
     "INSPECT_TOP_N": "普通链：TOP N alive 候选做 inspect_share（按匹配度降序取，admin 可配）",
     "MIN_VIDEO_SIZE_H": "普通链：内容体积小于此 GB 数的候选归「存疑」档（0 关闭体积筛选）",
@@ -95,8 +97,8 @@ SETTINGS_META: dict[str, str] = {
     "META_ENABLED": "是否对外提供 Stremio 影片详情（meta）能力（关闭后需依赖其它插件提供详情）",
     "META_VIDEOS_ENABLED": "剧集详情是否返回分集列表（关闭后剧集无法在 Stremio 展开选集）",
     "CATALOG_PAGE_SIZE": "catalog 单页返回条数（Stremio 默认 20）",
-    "CATALOG_CACHE_TTL": "热门/高分等目录缓存秒数（默认 21600，即 6 小时）",
-    "CATALOG_SEARCH_TTL": "搜索目录缓存秒数（默认 3600，即 1 小时）",
+    "CATALOG_CACHE_TTL": "热门/高分等目录缓存秒数（默认 172800，即 48 小时）",
+    "CATALOG_SEARCH_TTL": "搜索目录缓存秒数（默认 172800，即 48 小时）",
     "CATALOG_REGION": "catalog 目录语言（如 zh-CN；meta 详情始终中英双语）",
     "LLM_API_BASE": "大语言模型 API 地址（OpenAI 兼容，如 https://api.openai.com/v1，"
                     "留空禁用 AI 精选/文件名解析等高级功能）",
@@ -121,7 +123,7 @@ SETTINGS_META: dict[str, str] = {
     "DRPYS_CHECK": "是否对同源代表链接做 HEAD/GET 可达性检查（服务端探测，会拦截私网地址）",
     "DRPYS_CHECK_TIMEOUT": "可达性检查超时秒数",
     "DRPYS_REPORT_USAGE": "是否把产出直链的源上报 drpys 供排序（失败不影响取链）",
-    "DRPYS_CACHE_TTL": "直链缓存秒数（默认 300；直链有时效性，0 表示关闭）",
+    "DRPYS_CACHE_TTL": "直链缓存秒数（默认 86400，即 24 小时；0 表示关闭）",
     "DRPYS_STREAM_LINKS": "Stremio 兜底最多追加几条 drpys 直链",
 }
 

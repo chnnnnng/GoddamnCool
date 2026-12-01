@@ -110,6 +110,12 @@ def _quota_payload(user: dict) -> dict:
             "unlimited": unlimited,
             "total": db.get_play_total(config.DB_PATH, user["id"]),
         },
+        "stremio_search": {
+            "used": db.get_stremio_search_count(config.DB_PATH, user["id"]),
+            "limit": settings.get("LITE_DAILY_STREMIO_SEARCH_LIMIT"),
+            "unlimited": unlimited,
+            "total": db.get_stremio_search_total(config.DB_PATH, user["id"]),
+        },
     }
 
 

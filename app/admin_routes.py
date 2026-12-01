@@ -32,6 +32,7 @@ async def list_users(request: Request):
             "save_dir": u.get("save_dir") or "",
             "quota_used": db.get_search_count(config.DB_PATH, u["id"]),
             "transfer_used": db.get_transfer_count(config.DB_PATH, u["id"]),
+            "stremio_search_used": db.get_stremio_search_count(config.DB_PATH, u["id"]),
             "task_count": counts.get(u["id"], 0),
             "cookie_bound": db.load_user_cookie(config.DB_PATH, u["id"]) is not None,
         })

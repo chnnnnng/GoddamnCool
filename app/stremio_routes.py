@@ -121,6 +121,23 @@ async def _catalog_response(stream_token: str, vtype: str, catalog_id: str,
     if not user or user["disabled"] or vtype not in ("movie", "series"):
         return JSONResponse({"metas": []})
     extra = _parse_extra(extra_path, request)
+    search = (extra.get("search") or "").strip()
+    definition = catalogs.CATALOGS.get(catalog_id) or {}
+    if search and definition.get("source") == "search":
+        # Stremio 搜索配额：所有用户都计次（面板展示真实用量），
+        # 仅 Lite 超限时返回空列表（Pro/管理员不限）。
+        # 同一关键词的重复请求（一次搜索会同时打电影/剧集目录）不重复计次，
+        # 也不因恰好到达上限而被误拒。
+        unlimited = user["role"] == "admin" or user["tier"] == "pro"
+        if not unlimited:
+            limit = settings.get("LITE_DAILY_STREMIO_SEARCH_LIMIT")
+            used = db.get_stremio_search_count(config.DB_PATH, user["id"])
+            duplicate = db.stremio_search_recent(config.DB_PATH, user["id"], search)
+            if not duplicate and used >= limit:
+                status = f"今日 Stremio 搜索次数已用完（{limit}/{limit}），升级 Pro 解除限制"
+                return JSONResponse({"metas": []},
+                                    headers={"X-Addon-Status": quote(status, safe="")})
+        db.count_stremio_search(config.DB_PATH, user["id"], search)
     metas = await meta_service.get_catalog(vtype, catalog_id, extra=extra,
                                            user_id=user["id"])
     return JSONResponse({"metas": metas})

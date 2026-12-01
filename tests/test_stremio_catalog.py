@@ -38,10 +38,10 @@ def tmp_db(tmp_path, monkeypatch):
     return path
 
 
-def make_user(path):
+def make_user(path, email="c@test.io", tier="pro"):
     tok = new_stream_token()
-    db.create_user(path, "c@test.io", hash_password("password123"),
-                   "user", "pro", tok)
+    db.create_user(path, email, hash_password("password123"),
+                   "user", tier, tok)
     return tok
 
 
@@ -264,3 +264,91 @@ def test_meta_route(tmp_db, monkeypatch):
     # 未收录返回空 meta 而非报错
     assert client.get(f"/s/{tok}/meta/movie/tt404.json").json() == {"meta": {}}
     assert client.get("/s/deadbeef/meta/movie/tt1.json").status_code == 404
+
+
+# ---------- Lite：Stremio 搜索配额 ----------
+
+def _uid(path, tok):
+    return db.get_user_by_stream_token(path, tok)["id"]
+
+
+def test_stremio_search_quota_lite(tmp_db, monkeypatch):
+    tok = make_user(tmp_db, "lite@test.io", tier="lite")
+    from app import settings
+    settings.set(tmp_db, {"LITE_DAILY_STREMIO_SEARCH_LIMIT": 2})
+    monkeypatch.setattr(meta_service, "get_meta_provider", lambda: FakeProvider())
+    for q in ("a", "b"):
+        r = client.get(f"/s/{tok}/catalog/series/gdc.search.json",
+                       params={"search": q})
+        assert r.status_code == 200 and r.json()["metas"][0]["id"] == "tt3"
+    # 第三次：超限 -> 空列表 + 提示头
+    r = client.get(f"/s/{tok}/catalog/series/gdc.search.json",
+                   params={"search": "c"})
+    assert r.json() == {"metas": []}
+    from urllib.parse import unquote
+    assert "已用完" in unquote(r.headers.get("x-addon-status", ""))
+    assert db.get_stremio_search_count(tmp_db, _uid(tmp_db, tok)) == 2
+
+
+def test_stremio_search_dedup_movie_series(tmp_db):
+    """同一次搜索会同时请求电影/剧集目录，30s 内相同关键词只计一次。"""
+    tok = make_user(tmp_db, "lite@test.io", tier="lite")
+    uid = _uid(tmp_db, tok)
+    db.count_stremio_search(tmp_db, uid, "怪奇物语")
+    db.count_stremio_search(tmp_db, uid, "怪奇物语")
+    assert db.get_stremio_search_count(tmp_db, uid) == 1
+    db.count_stremio_search(tmp_db, uid, "另一个词")
+    assert db.get_stremio_search_count(tmp_db, uid) == 2
+
+
+def test_stremio_search_dedup_at_limit_not_blocked(tmp_db, monkeypatch):
+    """限额=1 时，同一次搜索的第二个目录请求不应被误判为超限。"""
+    tok = make_user(tmp_db, "lite2@test.io", tier="lite")
+    from app import settings
+    settings.set(tmp_db, {"LITE_DAILY_STREMIO_SEARCH_LIMIT": 1})
+    monkeypatch.setattr(meta_service, "get_meta_provider", lambda: FakeProvider())
+    r1 = client.get(f"/s/{tok}/catalog/movie/gdc.search.json",
+                    params={"search": "同一部"})
+    r2 = client.get(f"/s/{tok}/catalog/series/gdc.search.json",
+                    params={"search": "同一部"})
+    assert r1.json()["metas"] and r2.json()["metas"]
+    assert db.get_stremio_search_count(tmp_db, _uid(tmp_db, tok)) == 1
+    # 新关键词在限额已满时被拒
+    r3 = client.get(f"/s/{tok}/catalog/movie/gdc.search.json",
+                    params={"search": "新词"})
+    assert r3.json() == {"metas": []}
+
+
+def test_stremio_search_quota_pro_unlimited(tmp_db, monkeypatch):
+    tok = make_user(tmp_db, "pro@test.io", tier="pro")
+    from app import settings
+    settings.set(tmp_db, {"LITE_DAILY_STREMIO_SEARCH_LIMIT": 0})
+    monkeypatch.setattr(meta_service, "get_meta_provider", lambda: FakeProvider())
+    # Pro 不限：即使限额为 0 也照常返回并计次
+    r = client.get(f"/s/{tok}/catalog/series/gdc.search.json",
+                   params={"search": "任意"})
+    assert r.json()["metas"][0]["id"] == "tt3"
+    assert db.get_stremio_search_count(tmp_db, _uid(tmp_db, tok)) == 1
+
+
+def test_daily_usage_migration_adds_stremio_column(tmp_path):
+    """旧库 daily_usage 无 stremio_search_count 时，init 应自动补列且不丢旧数据。"""
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    c = sqlite3.connect(path)
+    c.execute(
+        """CREATE TABLE daily_usage (
+               user_id TEXT NOT NULL, day TEXT NOT NULL,
+               search_count INTEGER NOT NULL DEFAULT 0,
+               transfer_count INTEGER NOT NULL DEFAULT 0,
+               play_count INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (user_id, day))"""
+    )
+    c.execute("INSERT INTO daily_usage (user_id, day, search_count) "
+              "VALUES ('u1', '2026-01-01', 5)")
+    c.commit()
+    c.close()
+    db.init(path, SECRET)
+    assert db.get_search_count(path, "u1", day="2026-01-01") == 5
+    assert db.get_stremio_search_count(path, "u1") == 0
+    assert db.incr_stremio_search_count(path, "u1") == 1

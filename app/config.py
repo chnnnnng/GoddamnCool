@@ -55,8 +55,8 @@ TMDB_API_KEY: str = os.environ.get("TMDB_API_KEY", "") or _read_root_file("TMDB_
 # TMDBMetaProvider 会自动降级到 CheckTMDB IP。
 TMDB_BASE = "https://api.tmdb.org/3"
 TMDB_API_HOST = "api.tmdb.org"
-# 双语名/季集缓存有效期（秒）；连载剧集 7 天后自动刷新
-TMDB_META_TTL: float = float(os.environ.get("TMDB_META_TTL", str(7 * 86400)))
+# 双语名/季集缓存有效期（秒）；默认 48 小时
+TMDB_META_TTL: float = float(os.environ.get("TMDB_META_TTL", str(48 * 3600)))
 # CheckTMDB（github.com/cnwikee/CheckTMDB）：每日更新的 TMDB 可用 IP hosts 表，
 # 解决境内 api.themoviedb.org DNS 污染。github raw 境内常超时，走 jsdelivr CDN。
 CHECKTMDB_HOSTS_URL = ("https://cdn.jsdelivr.net/gh/cnwikee/CheckTMDB@main/"
@@ -70,8 +70,9 @@ CATALOG_ENABLED: bool = os.environ.get("CATALOG_ENABLED", "1").lower() in ("1", 
 META_ENABLED: bool = os.environ.get("META_ENABLED", "1").lower() in ("1", "true", "yes", "on")
 META_VIDEOS_ENABLED: bool = os.environ.get("META_VIDEOS_ENABLED", "1").lower() in ("1", "true", "yes", "on")
 CATALOG_PAGE_SIZE: int = int(os.environ.get("CATALOG_PAGE_SIZE", "20"))
-CATALOG_CACHE_TTL: int = int(os.environ.get("CATALOG_CACHE_TTL", "21600"))
-CATALOG_SEARCH_TTL: int = int(os.environ.get("CATALOG_SEARCH_TTL", "3600"))
+# 目录列表缓存：默认 48 小时（TMDB 数据库缓存统一 48h）
+CATALOG_CACHE_TTL: int = int(os.environ.get("CATALOG_CACHE_TTL", str(48 * 3600)))
+CATALOG_SEARCH_TTL: int = int(os.environ.get("CATALOG_SEARCH_TTL", str(48 * 3600)))
 CATALOG_REGION: str = os.environ.get("CATALOG_REGION", "zh-CN")
 
 # 外部资源检索（阶段 3）：PanSou 聚合搜索实例（github.com/fish2018/pansou，MIT）。
@@ -89,6 +90,8 @@ LITE_DAILY_SEARCH_LIMIT: int = int(os.environ.get("LITE_DAILY_SEARCH_LIMIT", "50
 LITE_DAILY_TRANSFER_LIMIT: int = int(os.environ.get("LITE_DAILY_TRANSFER_LIMIT", "10"))
 # Lite 用户每日 Stremio 在线播放次数上限（Pro/管理员不限；管理员可在 /admin 页面在线修改）
 LITE_DAILY_STREAMING_LIMIT: int = int(os.environ.get("LITE_DAILY_STREAMING_LIMIT", "50"))
+# Lite 用户每日 Stremio 目录搜索次数上限（Pro/管理员不限；管理员可在 /admin 页面在线修改）
+LITE_DAILY_STREMIO_SEARCH_LIMIT: int = int(os.environ.get("LITE_DAILY_STREMIO_SEARCH_LIMIT", "50"))
 # 搜索结果与分享详情缓存有效期（秒，默认 1 天）；0 关闭缓存
 SEARCH_CACHE_TTL: float = float(os.environ.get("SEARCH_CACHE_TTL", str(86400)))
 # 搜索后对"有效"候选做内容解析的最大条数
@@ -125,8 +128,8 @@ DRPYS_MAX_LINKS: int = int(os.environ.get("DRPYS_MAX_LINKS", "20"))
 DRPYS_CHECK: bool = os.environ.get("DRPYS_CHECK", "0").lower() in ("1", "true", "yes", "on")
 DRPYS_CHECK_TIMEOUT: float = float(os.environ.get("DRPYS_CHECK_TIMEOUT", "10"))
 DRPYS_REPORT_USAGE: bool = os.environ.get("DRPYS_REPORT_USAGE", "1").lower() in ("1", "true", "yes", "on")
-# 直链有时效性，缓存默认只有 5 分钟（0 关闭）
-DRPYS_CACHE_TTL: float = float(os.environ.get("DRPYS_CACHE_TTL", "300"))
+# 直链缓存默认 24 小时（0 关闭）
+DRPYS_CACHE_TTL: float = float(os.environ.get("DRPYS_CACHE_TTL", str(24 * 3600)))
 # Stremio 未命中网盘时最多追加几条 drpys 直链
 DRPYS_STREAM_LINKS: int = int(os.environ.get("DRPYS_STREAM_LINKS", "3"))
 

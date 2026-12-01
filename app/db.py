@@ -1,4 +1,5 @@
 """SQLite 存储：凭证（Fernet 加密）与转存任务（阶段 3 建记录，阶段 4 执行）。"""
+import hashlib
 import json
 import sqlite3
 import threading
@@ -141,6 +142,7 @@ def init(db_path: str, secret_key: str) -> None:
                    search_count INTEGER NOT NULL DEFAULT 0,
                    transfer_count INTEGER NOT NULL DEFAULT 0,
                    play_count INTEGER NOT NULL DEFAULT 0,
+                   stremio_search_count INTEGER NOT NULL DEFAULT 0,
                    PRIMARY KEY (user_id, day)
                )"""
         )
@@ -152,6 +154,9 @@ def init(db_path: str, secret_key: str) -> None:
         if "play_count" not in dcols:
             c.execute("ALTER TABLE daily_usage "
                       "ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0")
+        if "stremio_search_count" not in dcols:
+            c.execute("ALTER TABLE daily_usage "
+                      "ADD COLUMN stremio_search_count INTEGER NOT NULL DEFAULT 0")
         c.execute(
             """CREATE TABLE IF NOT EXISTS settings (
                    key TEXT PRIMARY KEY,             -- 管理员可编辑配置（白名单）
@@ -455,7 +460,7 @@ def delete_file_index_for_user(db_path: str, user_id: str) -> int:
 # ---- TMDB 元数据缓存 ----
 
 def get_tmdb_meta(db_path: str, imdb_id: str, vtype: str,
-                  ttl: float = 7 * 86400) -> dict | None:
+                  ttl: float = 48 * 3600) -> dict | None:
     """读取 TMDB 元数据缓存（双语名/季集），TTL 过期返回 None。"""
     with _lock, _conn(db_path) as c:
         row = c.execute(
@@ -942,6 +947,75 @@ def get_search_total(db_path: str, user_id: str) -> int:
             "SELECT COALESCE(SUM(search_count), 0) AS s FROM daily_usage "
             "WHERE user_id = ?", (user_id,)).fetchone()
     return row["s"] if row else 0
+
+
+# ---- Stremio 目录搜索配额（与网盘搜索分开计次） ----
+
+def incr_stremio_search_count(db_path: str, user_id: str) -> int:
+    """当日 Stremio 搜索次数 +1，返回累计值。"""
+    day = time.strftime("%Y-%m-%d")
+    with _lock, _conn(db_path) as c:
+        c.execute(
+            """INSERT INTO daily_usage (user_id, day, stremio_search_count)
+               VALUES (?, ?, 1)
+               ON CONFLICT(user_id, day) DO UPDATE SET
+                   stremio_search_count = stremio_search_count + 1""",
+            (user_id, day),
+        )
+        row = c.execute(
+            "SELECT stremio_search_count FROM daily_usage "
+            "WHERE user_id = ? AND day = ?", (user_id, day),
+        ).fetchone()
+    return row["stremio_search_count"]
+
+
+def get_stremio_search_count(db_path: str, user_id: str,
+                             day: str | None = None) -> int:
+    day = day or time.strftime("%Y-%m-%d")
+    with _lock, _conn(db_path) as c:
+        row = c.execute(
+            "SELECT stremio_search_count FROM daily_usage "
+            "WHERE user_id = ? AND day = ?", (user_id, day)).fetchone()
+    return row["stremio_search_count"] if row else 0
+
+
+def get_stremio_search_total(db_path: str, user_id: str) -> int:
+    """该用户历史累计 Stremio 搜索次数（全部日期求和）。"""
+    with _lock, _conn(db_path) as c:
+        row = c.execute(
+            "SELECT COALESCE(SUM(stremio_search_count), 0) AS s FROM daily_usage "
+            "WHERE user_id = ?", (user_id,)).fetchone()
+    return row["s"] if row else 0
+
+
+def _stremio_search_key(user_id: str, query: str) -> str:
+    digest = hashlib.sha1(
+        (query or "").strip().lower().encode("utf-8")).hexdigest()[:16]
+    return f"gdc:sq:{user_id}:{digest}"
+
+
+def stremio_search_recent(db_path: str, user_id: str, query: str) -> bool:
+    """该用户最近（去重窗口内）是否已用相同关键词搜索过。"""
+    if not (query or "").strip():
+        return False
+    return get_cache(db_path, _stremio_search_key(user_id, query)) is not None
+
+
+def count_stremio_search(db_path: str, user_id: str, query: str,
+                         window: float = 30.0) -> int:
+    """记录一次 Stremio 搜索并返回当日累计次数。
+
+    Stremio 一次搜索会同时请求电影/剧集两个 search 目录；用短期缓存
+    (user_id + 关键词) 去重，避免同一次搜索被计成两次。window 秒内
+    相同关键词只计一次。返回的是去重后的当日累计值。
+    """
+    if not (query or "").strip():
+        return incr_stremio_search_count(db_path, user_id)
+    key = _stremio_search_key(user_id, query)
+    if get_cache(db_path, key) is not None:
+        return get_stremio_search_count(db_path, user_id)
+    set_cache(db_path, key, 1, window)
+    return incr_stremio_search_count(db_path, user_id)
 
 
 def incr_transfer_count(db_path: str, user_id: str) -> int:

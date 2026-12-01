@@ -66,6 +66,7 @@
     kvRow('网盘', u.cookie_bound ? '夸克网盘 - 已绑定' : '未绑定');
     kvRow('今日搜索', String(u.quota_used));
     kvRow('今日转存', String(u.transfer_used));
+    kvRow('今日 Stremio 搜索', String(u.stremio_search_used));
     kvRow('任务数', String(u.task_count));
     kvRow('保存目录', u.save_dir || '（默认）');
     kvRow('注册时间', u.created_at || '');

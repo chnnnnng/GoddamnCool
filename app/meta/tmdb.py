@@ -452,7 +452,7 @@ class TMDBMetaProvider(MetaProvider):
             return None, ""
 
         _CACHE_KEY = f"kw:{vtype}:{kw.lower()}"
-        _KW_TTL = 3 * 86400
+        _KW_TTL = 48 * 3600  # 关键词 → IMDb 映射缓存，与 TMDB 数据库缓存统一 48h
         cached = db.get_tmdb_meta(path, _CACHE_KEY, vtype, ttl=_KW_TTL)
         if cached:
             saved_imdb = cached.get("imdb_id") or ""

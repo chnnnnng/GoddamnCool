@@ -14,6 +14,7 @@
     search:   { label: '搜索', desc: '网盘资源搜索' },
     transfer: { label: '转存', desc: '保存到我的网盘' },
     play:     { label: '播放', desc: 'Stremio 在线播放' },
+    stremio_search: { label: 'Stremio 搜索', desc: '目录搜索' },
   };
 
   function _quotaCard(qk, q) {
@@ -66,6 +67,7 @@
     box.appendChild(_quotaCard('search',   q.search));
     box.appendChild(_quotaCard('transfer', q.transfer));
     box.appendChild(_quotaCard('play',     q.play));
+    box.appendChild(_quotaCard('stremio_search', q.stremio_search));
   }
 
   function renderCookie() {
