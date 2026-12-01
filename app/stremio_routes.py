@@ -105,8 +105,16 @@ def _manifest() -> dict:
 
 
 def _stream_response(streams: list[dict], status: str) -> JSONResponse:
+    # 最后一道防御：stremio-core 反序列化 Stream 时 description 的 alias 就是
+    # title，同一对象同时下发两字段会 duplicate field，导致整条流列表解析失败
+    # （客户端显示“未找到流媒体”）。任何来源的流都不允许同时出现。
+    safe = [
+        {k: v for k, v in s.items() if k != "description"}
+        if isinstance(s, dict) and "title" in s and "description" in s else s
+        for s in streams
+    ]
     return JSONResponse(
-        {"streams": streams},
+        {"streams": safe},
         headers={"X-Addon-Status": quote(status or "ok", safe="")},
     )
 
@@ -117,8 +125,9 @@ def _binding_guide() -> list[dict]:
         return []
     return [{
         "name": f"{config.APP_NAME}\n未绑定网盘",
-        "title": "请先绑定你的夸克网盘 Cookie",
-        "description": "登录控制面板绑定个人网盘 Cookie 后即可播放",
+        # 只发 title：Stremio core 的 description 字段 alias 就是 title，
+        # 两者同时出现会 duplicate field 导致整条流列表解析失败。
+        "title": "请先绑定你的夸克网盘 Cookie\n登录控制面板绑定个人网盘 Cookie 后即可播放",
         "externalUrl": f"{config.BASE_URL}/panel",
     }]
 

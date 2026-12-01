@@ -729,15 +729,17 @@ async def test_stremio_fallback_shows_movie_name_and_metadata(service_env, monke
     meta = VideoMeta({"name": "奥德赛", "name_zh": "奥德赛", "type": "movie"})
     stream = (await ss.StreamService(db_path=service_env)._drpys_streams(
         meta, "movie", None, None))[0]
-    assert stream["title"] == "奥德赛 2024 · 第1集"
-    desc = stream["description"]
-    assert "影片：奥德赛 2024" in desc
-    assert "TMDB：奥德赛" in desc
-    assert "分集：第1集" in desc
-    assert "线路：线路1" in desc
-    assert "可达性" not in desc  # 检查状态只用于过滤，不向用户展示
-    assert "时长：2:02:00" in desc and "大小：5.0GB" in desc
-    assert "清晰度/备注：1080P" in desc and "年份：2024" in desc
+    text = stream["title"]
+    assert text.splitlines()[0] == "奥德赛 2024 · 第1集"
+    assert "影片：奥德赛 2024" in text
+    assert "TMDB：奥德赛" in text
+    assert "分集：第1集" in text
+    assert "线路：线路1" in text
+    assert "可达性" not in text  # 检查状态只用于过滤，不向用户展示
+    assert "时长：2:02:00" in text and "大小：5.0GB" in text
+    assert "清晰度/备注：1080P" in text and "年份：2024" in text
+    # Stremio core 中 title 是 description 的 alias，绝不能同时下发
+    assert "description" not in stream
 
 
 @pytest.mark.asyncio
@@ -783,7 +785,7 @@ async def test_stremio_fallback_maps_legacy_mime_in_check_meta(
     monkeypatch.setattr(ss, "PlayUrlService", lambda db_path: _FakePlayUrlService(links))
     meta = VideoMeta({"name": "奥德赛", "type": "movie"})
     desc = (await ss.StreamService(db_path=service_env)._drpys_streams(
-        meta, "movie", None, None))[0]["description"]
+        meta, "movie", None, None))[0]["title"]
     assert "格式：M3U8" in desc
     assert "application/vnd.apple.mpegurl" not in desc
 
@@ -990,3 +992,60 @@ async def test_empty_result_cached_with_short_ttl(service_env, monkeypatch):
     assert result["links"] == []
     assert saved and saved[0][2]["links"] == []
     assert saved[0][1] == 900
+
+
+@pytest.mark.asyncio
+async def test_stremio_payload_avoids_serde_duplicate_fields(service_env, monkeypatch):
+    """Stremio core 用 serde 反序列化：Stream.description alias=title、
+    Video.title alias=name。同一对象同时返回两字段会 duplicate field，
+    导致整条流 / 整份分集列表解析失败（客户端显示“未找到流媒体”）。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 2}))
+    links = [{"source": "源A", "title": "庆余年 第1集", "play_title": "第1集",
+              "url": "https://media.test/1.mp4", "headers": {}, "check": None}]
+    monkeypatch.setattr(ss, "PlayUrlService",
+                        lambda db_path: _FakePlayUrlService(links))
+    user = _stremio_user(service_env, monkeypatch)
+
+    async def fake_fetch_meta(*args, **kwargs):
+        return VideoMeta({"imdb_id": "tt0000001", "name": "庆余年",
+                          "name_zh": "庆余年", "type": "series"})
+
+    monkeypatch.setattr(ss, "fetch_meta", fake_fetch_meta)
+    r = client.get(f"/s/{user['stream_token']}/stream/series/tt0000001:1:1.json")
+    streams = r.json()["streams"]
+    assert streams
+    for stream in streams:
+        assert not ("title" in stream and "description" in stream), stream
+
+    # 未绑定网盘引导流
+    guide = sr._binding_guide()
+    assert guide and not ("title" in guide[0] and "description" in guide[0])
+    # 网盘未命中引导流
+    svc = ss.StreamService(db_path=service_env)
+    for stream in svc._with_guidance("movie", "tt0000001", "原因"):
+        assert not ("title" in stream and "description" in stream), stream
+
+    # 网盘直链流
+    class _Res:
+        filename = "测试.2024.1080p.mkv"
+        source_name = "夸克"
+        video_size = 1
+        headers = {"Cookie": "x"}
+        url = "https://cdn.test/a.mkv"
+
+    direct = svc._to_stream(_Res(), "原因")
+    assert not ("title" in direct and "description" in direct), direct
+
+    # meta.videos：只发 title，不能同时发 name
+    from app.meta.stremio import _video
+    video = _video("tt0000001", {"season": 1, "episode": 2, "name": "第2集"})
+    assert "name" not in video and video["title"] == "第2集"
+
+    # 响应层兜底：外部/未来来源同时带上两字段时也要剔除 description
+    import json
+    resp = sr._stream_response([{"title": "标题", "description": "描述"},
+                                {"description": "仅描述"}], "ok")
+    got = json.loads(resp.body)["streams"]
+    assert got == [{"title": "标题"}, {"description": "仅描述"}]

@@ -358,14 +358,19 @@ class StreamService:
             meta_line = _drpys_meta_line(link)
             if meta_line:
                 lines.append(meta_line)
-            stream_title = movie or play_title
+            # 注意：Stremio core 用 serde 反序列化 Stream，其中 description 带
+            # `alias = "title"`；两者同时出现会触发 duplicate field 错误，导致整个
+            # streams 数组解析失败（客户端显示“未找到流媒体”）。Nuvio 等宽松解析
+            # 的客户端不受影响，所以这里只保留 title（Torrentio 同款写法）。
+            summary = movie or play_title
             if movie and play_title and play_title != movie:
-                stream_title = f"{movie} · {play_title}"
+                summary = f"{movie} · {play_title}"
+            detail = "\n".join(lines[1:])   # 首行是源名，已由 name 展示
+            title = f"{summary[:200]}\n{detail}" if summary else detail
             streams.append({
                 "url": url,
                 "name": f"drpys · {source}"[:80],
-                "title": stream_title[:200],
-                "description": "\n".join(lines),
+                "title": title,
                 "behaviorHints": {
                     "notWebReady": True,
                     "bingeGroup": f"drpys-{source}-{link.get('title') or ''}"[:120],
@@ -497,8 +502,8 @@ class StreamService:
                 extra = f"。此前转存任务{st}，点击重新选择资源。"
         return [{
             "name": f"{config.ADDON_NAME}\n外部搜索",
-            "title": "未在网盘找到匹配，点击查看候选资源或转存进度",
-            "description": f"{reason}{extra}",
+            # 只发 title（不要同时发 description），原因见 _drpys_streams 注释
+            "title": f"未在网盘找到匹配，点击查看候选资源或转存进度\n{reason}{extra}",
             "externalUrl": url,
         }]
 
@@ -519,7 +524,7 @@ class StreamService:
         return {
             "url": resource.url,
             "name": f"{resource.source_name}\n{quality}".rstrip(),
-            "title": resource.filename,
-            "description": desc,
+            # 只发 title（不要同时发 description），原因见 _drpys_streams 注释
+            "title": desc,
             "behaviorHints": hints,
         }

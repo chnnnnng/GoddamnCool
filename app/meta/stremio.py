@@ -24,7 +24,8 @@ def _video(imdb_id: str, v: dict) -> dict:
     name = v.get("name") or v.get("title") or f"S{season}E{episode}"
     return {
         "id": video_id(imdb_id, season, episode),
-        "name": name,
+        # 只发 title：stremio-core 的 Video.title 带 alias = "name"，
+        # 同时发 name 会触发 duplicate field，导致整份 meta.videos 解析失败。
         "title": name,
         "season": season,
         "episode": episode,
