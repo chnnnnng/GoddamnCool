@@ -256,8 +256,10 @@ def test_health():
 def test_drpys_meta_line():
     line = ss._drpys_meta_line({
         "meta": {"quality": "1080p", "year": "2024"},
-        "check": {"meta": {"content_type": "video/mp4"}},
+        "check": {"meta": {"content_type": "video/mp4",
+                           "resolution": "1920x1080"}},
     })
     assert "清晰度/备注：1080p" in line
+    assert "实际分辨率：1920x1080" in line
     assert "年份：2024" in line
     assert "格式：MP4" in line

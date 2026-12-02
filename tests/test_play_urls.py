@@ -517,6 +517,72 @@ async def test_check_link_drops_truncated_m3u8_duration(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_check_link_master_playlist_uses_highest_resolution(monkeypatch):
+    """master 里有多个变体时，优先选 RESOLUTION 最高的，并记录真实分辨率。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    master = (b"#EXTM3U\n"
+              b"#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720\n"
+              b"low/index.m3u8\n"
+              b"#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=3840x2160\n"
+              b"high/index.m3u8\n"
+              b"#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n"
+              b"mid/index.m3u8\n")
+    media = b"#EXTM3U\n#EXTINF:600,\nseg.ts\n#EXT-X-ENDLIST\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/index.m3u8":
+            return httpx.Response(200, content=master)
+        if path == "/high/index.m3u8":
+            return httpx.Response(200, content=media)
+        if path == "/high/seg.ts":
+            return httpx.Response(200, headers={"Content-Length": "524288"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/index.m3u8", {}, 2.0)
+    assert result["ok"] is True
+    assert result["meta"]["resolution"] == "3840x2160"
+    assert result["meta"]["duration"] == "10:00"
+
+
+@pytest.mark.asyncio
+async def test_check_link_master_resolution_without_metadata(monkeypatch):
+    """Stremio 检查用 metadata=False，也要从 master 读分辨率，但不请求变体。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    requested: list[str] = []
+    master = (b"#EXTM3U\n"
+              b"#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1920x1080\n"
+              b"high/index.m3u8\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={
+                "Content-Type": "application/vnd.apple.mpegurl"})
+        if request.url.path == "/index.m3u8":
+            return httpx.Response(200, content=master)
+        return httpx.Response(200, content=b"#EXTM3U\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/index.m3u8", {}, 2.0,
+                                     metadata=False)
+    assert result["ok"] is True
+    assert result["meta"]["resolution"] == "1920x1080"
+    assert "/high/index.m3u8" not in requested
+
+
+@pytest.mark.asyncio
 async def test_check_link_master_playlist_uses_best_variant(monkeypatch):
     """master 列表没有 EXTINF，需递归进最高码率变体才能拿到时长/大小。"""
     async def public(url):
@@ -596,6 +662,39 @@ def test_sort_links_prefers_config_source_order_on_equal_quality():
     ]
     ordered = sort_links(links, ["奥德赛"], source_order=["源A", "源B"])
     assert [link["source"] for link in ordered] == ["源A", "源B"]
+
+
+def test_quality_from_resolution_maps_master_resolution():
+    assert dc.quality_from_resolution("3840x2160") == 5
+    assert dc.quality_from_resolution("1920X1080") == 4
+    assert dc.quality_from_resolution("1920x800") == 4    # 1080p 宽银幕
+    assert dc.quality_from_resolution("1440x1080") == 4   # 1080p 4:3
+    assert dc.quality_from_resolution("1280x720") == 3
+    assert dc.quality_from_resolution("1080x608") == 2    # 约 480p，不是 1080p
+    assert dc.quality_from_resolution("854x480") == 2
+    assert dc.quality_from_resolution("426x240") == 1
+    assert dc.quality_from_resolution("") is None
+    assert dc.quality_from_resolution(None) is None
+
+
+def test_sort_links_actual_resolution_overrides_text_quality():
+    links = [
+        {"title": "奥德赛", "play_title": "4K 蓝光",
+         "url": "https://media.test/down.m3u8",
+         "check": {"ok": True, "meta": {"resolution": "854x480"}}},
+        {"title": "奥德赛", "play_title": "720p",
+         "url": "https://media.test/up.m3u8",
+         "check": {"ok": True, "meta": {"resolution": "3840x2160"}}},
+        {"title": "奥德赛", "play_title": "枪版",
+         "url": "https://media.test/cam.m3u8",
+         "check": {"ok": True, "meta": {"resolution": "1920x1080"}}},
+    ]
+    ordered = sort_links(links, ["奥德赛"])
+    assert [link["url"] for link in ordered] == [
+        "https://media.test/up.m3u8",     # 文字 720p，但实际 4K
+        "https://media.test/down.m3u8",   # 文字 4K，但实际 480p
+        "https://media.test/cam.m3u8",    # 枪版无论分辨率多高都垫底
+    ]
 
 
 def test_quality_score_ranks_resolution_and_penalizes_cam():

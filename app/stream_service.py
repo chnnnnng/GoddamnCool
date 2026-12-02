@@ -33,6 +33,7 @@ _drpys_inflight: dict[str, tuple[asyncio.Task, list]] = {}
 
 # drpys 直链可带的元数据（接口字段 + 可达性探测字段），按展示优先级排列
 _DRPYS_META_LABELS = (
+    ("resolution", "实际分辨率"),
     ("quality", "清晰度/备注"),
     ("duration", "时长"),
     ("size", "大小"),

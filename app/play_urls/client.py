@@ -191,6 +191,35 @@ def quality_score(*values) -> int:
     return 0
 
 
+_RESOLUTION_RE = re.compile(r"(\d{2,5})\s*[x×]\s*(\d{2,5})", re.IGNORECASE)
+
+
+def quality_from_resolution(value) -> int | None:
+    """把 HLS master 的 RESOLUTION（如 1920x1080）转成画质档。
+
+    这是播放列表声明的真实分辨率，优先于标题里的「4K/蓝光/高清」等文字。
+    无法解析时返回 None，调用方继续使用 quality_score 的文字评分。
+    """
+    match = _RESOLUTION_RE.search(str(value or ""))
+    if not match:
+        return None
+    width, height = int(match.group(1)), int(match.group(2))
+    # 宽银幕影片常是 1920x800、1440x1080 这类非 16:9 分辨率；
+    # 按 16:9 折算等效高度，避免把 1080p 宽银幕误判成 720p。
+    effective_height = max(height, round(width * 9 / 16))
+    if effective_height >= 2000:
+        return 5          # 2160p / 4K
+    if effective_height >= 1000:
+        return 4          # 1080p / 1440p
+    if effective_height >= 700:
+        return 3          # 720p
+    if effective_height >= 300:
+        return 2          # 480p / 360p
+    if effective_height > 0:
+        return 1          # 240p 及以下
+    return None
+
+
 _EXTRA_FEATURE_RE = re.compile(
     r"(?:预告|花絮|片花|特辑|幕后|采访|彩蛋|解说|制作特辑)")
 
@@ -793,15 +822,23 @@ def _parse_m3u8_duration(text: str) -> float | None:
     return sum(values) if values else None
 
 
-def _pick_variant_url(text: str, base_url: str) -> str:
-    """master 播放列表选码率最高的变体（分辨率通常也最高）。"""
-    best_url, best_bw = "", -1
+def _parse_variants(text: str, base_url: str) -> list[dict]:
+    """解析 master 播放列表的变体：地址、带宽、RESOLUTION 声明的分辨率。"""
+    variants: list[dict] = []
     lines = text.splitlines()
     for index, line in enumerate(lines):
         if not line.strip().startswith("#EXT-X-STREAM-INF:"):
             continue
-        match = re.search(r"\bBANDWIDTH=(\d+)", line)
-        bandwidth = int(match.group(1)) if match else 0
+        bandwidth_match = re.search(r"\bBANDWIDTH=(\d+)", line, re.IGNORECASE)
+        bandwidth = int(bandwidth_match.group(1)) if bandwidth_match else 0
+        resolution = None
+        width = height = None
+        resolution_match = re.search(
+            r"\bRESOLUTION=(\d{2,5})x(\d{2,5})\b", line, re.IGNORECASE)
+        if resolution_match:
+            width, height = (int(resolution_match.group(1)),
+                             int(resolution_match.group(2)))
+            resolution = f"{width}x{height}"
         for following in lines[index + 1:]:
             candidate = following.strip()
             if not candidate:
@@ -809,28 +846,50 @@ def _pick_variant_url(text: str, base_url: str) -> str:
             if candidate.startswith("#"):
                 break
             url = urljoin(base_url, candidate)
-            if url.lower().startswith(("http://", "https://")) and bandwidth > best_bw:
-                best_url, best_bw = url, bandwidth
+            if url.lower().startswith(("http://", "https://")):
+                variants.append({
+                    "url": url,
+                    "bandwidth": bandwidth,
+                    "width": width,
+                    "height": height,
+                    "resolution": resolution,
+                })
             break
-    return best_url
+    return variants
+
+
+def _pick_variant(text: str, base_url: str) -> dict | None:
+    """选真实分辨率最高的变体；分辨率未知时退回码率最高。"""
+    variants = _parse_variants(text, base_url)
+    if not variants:
+        return None
+    return max(variants, key=lambda variant: (
+        variant.get("height") or 0,
+        variant.get("width") or 0,
+        variant.get("bandwidth") or 0,
+    ))
 
 
 async def _read_m3u8_meta(client: httpx.AsyncClient, url: str, headers: dict,
                           timeout: float, text: str, complete: bool,
                           depth: int = 0) -> dict:
-    """从播放列表提取时长/估算大小；master 列表递归进入最高码率变体。"""
+    """从播放列表提取时长/分辨率/估算大小；master 递归进入最高分辨率变体。"""
     meta: dict = {}
     if "#EXT-X-STREAM-INF" in text and "#EXTINF" not in text:
         if depth >= 2:
             return meta
-        variant = _pick_variant_url(text, url)
-        if not variant or not await _is_public_http_url(variant):
+        variant = _pick_variant(text, url)
+        if not variant:
+            return meta
+        if variant.get("resolution"):
+            meta["resolution"] = variant["resolution"]
+        if not await _is_public_http_url(variant["url"]):
             return meta
         raw = None
         try:
             get_headers = {k: v for k, v in (headers or {}).items()
                            if str(k).lower() != "range"}
-            async with client.stream("GET", variant, headers=get_headers,
+            async with client.stream("GET", variant["url"], headers=get_headers,
                                      timeout=timeout) as resp:
                 if resp.status_code < 400:
                     raw = await _read_limited(resp, _M3U8_META_LIMIT)
@@ -839,9 +898,11 @@ async def _read_m3u8_meta(client: httpx.AsyncClient, url: str, headers: dict,
         if raw is None:
             return meta
         sub = raw.decode("utf-8", "replace")
-        return await _read_m3u8_meta(
-            client, variant, headers, timeout, sub,
+        sub_meta = await _read_m3u8_meta(
+            client, variant["url"], headers, timeout, sub,
             "#EXT-X-ENDLIST" in sub or len(raw) < _M3U8_META_LIMIT, depth + 1)
+        meta.update(sub_meta)
+        return meta
     if not complete:
         return meta
     duration = _parse_m3u8_duration(text)
@@ -1040,6 +1101,11 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                                     return {"ok": False, "status": status,
                                             "error": "不是有效的 HLS 播放列表",
                                             "meta": {}, "ms": int((time.monotonic() - started) * 1000)}
+                                # master 里声明的真实分辨率对 Stremio 排序也有用，
+                                # 即使 metadata=False 也要解析（不再额外请求变体）。
+                                variant = _pick_variant(text, url)
+                                if variant and variant.get("resolution"):
+                                    meta["resolution"] = variant["resolution"]
                                 if metadata:
                                     meta.update(await _read_m3u8_meta(
                                         client, url, request_headers, timeout, text,

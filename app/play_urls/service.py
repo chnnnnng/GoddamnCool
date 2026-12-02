@@ -57,9 +57,18 @@ def sort_links(links: list, keywords, source_order=None) -> list:
         meta: dict = dict(link.get("meta") or {})
         if isinstance(check, dict):
             meta.update(check.get("meta") or {})
-        quality = dc.quality_score(
+        text_quality = dc.quality_score(
             title, play_title, str(link.get("play_from") or ""),
             meta.get("quality"), meta.get("format"))
+        # HLS master 声明的分辨率优先于标题/备注里的文字画质；
+        # 枪版/抢先版仍然一票否决，避免「1080p 枪版」压过正常片源。
+        actual_quality = dc.quality_from_resolution(meta.get("resolution"))
+        if text_quality == -1:
+            quality = -1
+        elif actual_quality is not None:
+            quality = actual_quality
+        else:
+            quality = text_quality
         fmt = dc.format_score(str(link.get("url") or ""),
                               str(meta.get("format") or ""))
         match = (min(dc.title_score(title, word) for word in words)
@@ -199,9 +208,9 @@ class PlayUrlService:
             sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v10：严格片名/年份/集数过滤，缓存按季、集、年份和达标数量隔离；
-        # v9 旧缓存里混入了衍生剧、整季链接和 3xx 落地页，必须整体失效。
-        cache_key = (f"drpys:v10:{normalized_keyword}"
+        # v11：严格片名/年份/集数过滤，缓存按季、集、年份和达标数量隔离；
+        # v10 旧缓存没有 HLS master 实际分辨率，无法按真实画质排序，整体失效。
+        cache_key = (f"drpys:v11:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
                      f"|p{int(playable_only)}|s{season if season is not None else ''}"
