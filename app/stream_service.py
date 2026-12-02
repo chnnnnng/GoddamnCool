@@ -1,7 +1,7 @@
-"""Stream 业务编排：IMDb ID → MetaProvider 元数据 → drpys 在线直链 → Stremio Stream。
+"""Stream 业务编排：IMDb ID → MetaProvider 元数据 → drpys 直链 → Stremio Stream。
 
-本分支只提供在线流媒体：不接入任何网盘搜索、转存或网盘播放能力。
-所有播放源均来自 drpys 直链（可直接交给播放器打开的 http(s) 地址）。
+本分支不接入网盘账号绑定或转存任务：所有播放源都来自 drpys（在线网页源与网盘源），
+最终交给播放器的都是可直接打开的 http(s) 直链（网盘源由 drpys 换取带签名的 CDN 地址）。
 """
 import asyncio
 import logging

@@ -23,6 +23,20 @@ DEFAULT_HEADERS = {
     "Accept": "application/json",
 }
 
+# 网盘源返回的是带签名的临时 CDN 直链（有效期约一天），缓存太久会返回过期链接。
+_PAN_CACHE_TTL = 1800.0
+
+
+def _find_push_agent(sites: list) -> tuple[str, str]:
+    """找到 drpys 的推送代理源（push_agent），用于把 push:// 分享链接换成直链。"""
+    for site in sites or []:
+        api = str(site.get("api") or "")
+        name = str(site.get("name") or site.get("key") or "")
+        haystack = f"{api} {name}".lower()
+        if "push_agent" in haystack or "推送" in name:
+            return api, dc.normalize_extend(site.get("ext"))
+    return "", ""
+
 
 def _as_list(value) -> list:
     """字符串按单值处理，避免把字符串逐字符拆开。"""
@@ -210,9 +224,9 @@ class PlayUrlService:
             sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v13：严格片名/年份/集数过滤，缓存按季、集、年份和达标数量隔离；
-        # v12 的 Stremio 检查没有记录 HLS 时长，无法识别只返回半部影片的残缺源，整体失效。
-        cache_key = (f"drpys:v13:{normalized_keyword}"
+        # v14：网盘源（quark 等）在播放阶段用 Cookie 换带签名的 CDN 直链，
+        # 并解析 push:// 分享链接；v13 会把这类可播放链接当作非 http 丢弃。
+        cache_key = (f"drpys:v14:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
                      f"|p{int(playable_only)}|s{season if season is not None else ''}"
@@ -240,6 +254,9 @@ class PlayUrlService:
                     sites, fetch_errors = await self._fetch_all_sites(
                         client, host, pwd, admin_user, admin_pass, timeout, sub_codes)
                     result["errors"].extend(fetch_errors)
+                    # 推送代理源通常不参与搜索，但解析 push:// 分享链接必须用它，
+                    # 所以在按 searchable 过滤之前先取出来。
+                    push_api, push_extend = _find_push_agent(sites)
                     if source_keys:
                         sites = [
                             site for site in sites
@@ -285,7 +302,8 @@ class PlayUrlService:
                                     item_limit=source_item_limit,
                                     playable_only=playable_only, season=season,
                                     keyword=keyword, year=year, episode=episode,
-                                    concurrency=4))
+                                    concurrency=4,
+                                    push_api=push_api, push_extend=push_extend))
                                 collect_tasks[task] = (rank, name)
                                 # 适当多试几个源以覆盖“前几个源都是磁力/解析链”的情况，
                                 # 但不再像原来那样为凑满 limit 个成功源而等遍全部慢源。
@@ -361,7 +379,12 @@ class PlayUrlService:
                   "links": len(result["links"])})
         if use_cache and ttl > 0:
             if result["links"]:
-                db.set_cache(self.db_path, cache_key, result, ttl)
+                # 网盘直链是带签名的临时地址，缩短缓存避免返回过期链接。
+                has_pan = any(
+                    str((link.get("headers") or {}).get("Cookie") or "").strip()
+                    for link in result["links"])
+                db.set_cache(self.db_path, cache_key, result,
+                             min(ttl, _PAN_CACHE_TTL) if has_pan else ttl)
             else:
                 # 空结果也缓存（短 TTL）：中英文名并发兜底时，没人命中英文名
                 # 的那个关键词本会每次重跑一遍完整取链，白白拖慢每次请求。

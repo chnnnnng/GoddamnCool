@@ -67,6 +67,46 @@ def test_parse_play_items_and_direct_filter():
         "https://a/v?n=1"
 
 
+def test_pick_direct_url_from_netdisk_play_response():
+    """网盘播放响应是 [名称, 地址, ...] 扁平数组，要挑直链并去掉 #isVideo 片段。"""
+    played = {"parse": 0, "url": [
+        "无限super",
+        "https://cdn.test/a.mp4#isVideo=true##fastPlayMode##threads=20#",
+        "无限猫super",
+        "https://drpys.test/mediaProxy?thread=6&url=x",
+    ], "header": {"Cookie": "c=1"}}
+    assert dc.iter_played_urls(played["url"]) == [
+        ("无限super", "https://cdn.test/a.mp4#isVideo=true##fastPlayMode##threads=20#"),
+        ("无限猫super", "https://drpys.test/mediaProxy?thread=6&url=x"),
+    ]
+    assert dc.pick_direct_url(played) == ("无限super", "https://cdn.test/a.mp4")
+    assert dc.strip_url_fragment("https://a/b.mp4#x#y") == "https://a/b.mp4"
+    # 单字符串 / 纯地址数组 / 对象数组都要兼容
+    assert dc.pick_direct_url({"url": "https://cdn.test/s.mp4"}) == \
+        ("", "https://cdn.test/s.mp4")
+    assert dc.pick_direct_url({"url": ["https://cdn.test/x.mp4"]}) == \
+        ("", "https://cdn.test/x.mp4")
+    assert dc.pick_direct_url(
+        {"url": [{"name": "原画", "url": "https://cdn.test/y.mp4"}]}) == \
+        ("原画", "https://cdn.test/y.mp4")
+    # 只剩 mediaProxy 时没有可直连的地址
+    assert dc.pick_direct_url(
+        {"url": ["猫", "https://drpys.test/mediaProxy?url=x"]}) is None
+
+
+def test_push_share_url_and_raw_fallback():
+    assert dc.push_share_url({"url": "push://https://pan.quark.cn/s/abc"}) == \
+        "https://pan.quark.cn/s/abc"
+    assert dc.push_share_url(
+        {"url": ["线路", "push://https://pan.quark.cn/s/abc"]}) == \
+        "https://pan.quark.cn/s/abc"
+    assert dc.push_share_url({"url": "https://cdn.test/a.mp4"}) == ""
+    assert dc.pick_direct_url({"url": "push://https://pan.quark.cn/s/abc"}) is None
+    # 非 Stremio 调用仍保留 magnet 等地址，交给 playable_only 过滤
+    assert dc.raw_played_url({"url": "magnet:?xt=urn:btih:abc"}) == \
+        "magnet:?xt=urn:btih:abc"
+
+
 # ---------- 服务编排（MockTransport） ----------
 
 @pytest.fixture()
@@ -189,6 +229,179 @@ async def test_playable_only_skips_non_http_sources(service_env):
     assert stremio["sources"] == ["直链源"]
     assert [link["url"] for link in stremio["links"]] == [
         "https://media.test/b.mp4"]
+
+
+@pytest.mark.asyncio
+async def test_push_netdisk_source_yields_cdn_direct_link(service_env):
+    """夸克影视[盘] 这类源在播放阶段返回 push://<分享链接>，
+    应转交 push_agent 解析成最终 CDN 直链并带上 header.Cookie。"""
+    calls: list[str] = []
+    push_timeouts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        params = dict(request.url.params)
+        if path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "夸克影视[盘](DS)", "api": "http://drpys.test/api/pan",
+                 "searchable": True},
+                {"name": "推送代理(DS)", "api": "http://drpys.test/api/push_agent",
+                 "searchable": False},
+            ]})
+        if path.endswith("/push_agent"):
+            calls.append("push")
+            timeout = request.extensions.get("timeout") or {}
+            push_timeouts.append(float(timeout.get("read") or 0))
+            if params.get("ac") == "vod":
+                return httpx.Response(200, json={"list": [{
+                    "vod_name": "奥德赛",
+                    "vod_play_from": "Quark-share123",
+                    "vod_play_url": "奥德赛.2026.mp4$tok123"}]})
+            if "play" in params:
+                return httpx.Response(200, json={
+                    "parse": 0,
+                    "url": ["无限super",
+                            "https://cdn.quark.test/a.mp4#isVideo=true##threads=20#",
+                            "无限猫super",
+                            "http://drpys.test/mediaProxy?url=x"],
+                    "header": {"Cookie": "b-user-id=abc; __pus=def"}})
+            return httpx.Response(200, json={"list": []})
+        if params.get("ac") == "detail":
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "奥德赛", "vod_play_from": "夸克",
+                "vod_play_url": "夸克网盘$push://https://pan.quark.cn/s/share123"}]})
+        if "play" in params:
+            calls.append("pan")
+            return httpx.Response(200, json={
+                "parse": 0, "url": "push://https://pan.quark.cn/s/share123"})
+        return httpx.Response(200, json={
+            "list": [{"vod_id": "v1", "vod_name": "奥德赛"}]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("奥德赛", limit=1, max_links=2, use_cache=False,
+                              playable_only=True, timeout=1.0)
+    assert result["sources"] == ["夸克影视[盘](DS)"]
+    assert len(result["links"]) == 1
+    link = result["links"][0]
+    # push:// 已被换成不带 /mediaProxy 的直链，且去掉了 #isVideo 片段
+    assert link["url"] == "https://cdn.quark.test/a.mp4"
+    assert link["headers"]["Cookie"] == "b-user-id=abc; __pus=def"
+    assert link["play_from"] == "Quark-share123"
+    assert link["play_title"] == "奥德赛.2026.mp4"
+    assert "push" in calls and "pan" in calls
+    # 即使普通搜索超时只有 1s，push_agent 解析仍用放宽后的超时（否则会整批失败）
+    assert push_timeouts and min(push_timeouts) >= dc.PUSH_RESOLVE_TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_push_netdisk_series_filters_episode(service_env):
+    """网盘源的播放项标题只有“夸克网盘”、没有集号；按集取链时不能提前丢弃，
+    应交给 push_agent 解析出文件列表后只保留目标集。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "夸克影视[盘](DS)", "api": "http://drpys.test/api/pan",
+                 "searchable": True},
+                {"name": "推送代理(DS)", "api": "http://drpys.test/api/push_agent",
+                 "searchable": False},
+            ]})
+        if request.url.path.endswith("/push_agent"):
+            if params.get("ac") == "vod":
+                return httpx.Response(200, json={"list": [{
+                    "vod_name": "流人",
+                    "vod_play_from": "Quark-shareabc",
+                    "vod_play_url": "流人.S01E01.mp4$tok1#流人.S01E02.mp4$tok2"}]})
+            play = str(params.get("play") or "")
+            episode = 1 if play == "tok1" else 2
+            return httpx.Response(200, json={
+                "parse": 0,
+                "url": ["无限super", f"https://cdn.quark.test/e{episode}.mp4"],
+                "header": {"Cookie": "c=1"}})
+        if params.get("ac") == "detail":
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "流人", "vod_play_from": "夸克",
+                "vod_play_url": "夸克网盘$push://https://pan.quark.cn/s/shareabc"}]})
+        if "play" in params:
+            return httpx.Response(200, json={
+                "parse": 0, "url": "push://https://pan.quark.cn/s/shareabc"})
+        return httpx.Response(200, json={
+            "list": [{"vod_id": "v1", "vod_name": "流人 第一季"}]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("流人", season=1, episode=1, limit=1, max_links=5,
+                              use_cache=False, playable_only=True, timeout=5.0)
+    urls = [link["url"] for link in result["links"]]
+    assert urls == ["https://cdn.quark.test/e1.mp4"]
+    assert result["links"][0]["play_title"] == "流人.S01E01.mp4"
+
+
+@pytest.mark.asyncio
+async def test_push_resolve_skips_wrong_season(service_env):
+    """push_agent 详情含多季时，按目标季过滤，避免“要第 5 季却播第 1 季”。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if params.get("ac") == "vod":
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "流人", "vod_play_from": "Quark-x",
+                "vod_play_url": "流人.S01E01.mp4$tok1#流人.S05E01.mp4$tok5"}]})
+        play = str(params.get("play") or "")
+        return httpx.Response(200, json={
+            "parse": 0, "url": ["无限super", f"https://cdn.test/{play}.mp4"],
+            "header": {"Cookie": "c=1"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 timeout=5.0) as client:
+        got = await dc._resolve_push_played(
+            client, "http://drpys.test/api/push_agent", "",
+            "https://pan.quark.cn/s/x", 1.0, episode=1, season=5)
+    assert got is not None
+    flag, play_title, play_id, played = got
+    assert play_title == "流人.S05E01.mp4"
+    assert play_id == "tok5"
+    assert dc.pick_direct_url(played) == ("无限super", "https://cdn.test/tok5.mp4")
+
+
+@pytest.mark.asyncio
+async def test_push_link_kept_raw_when_no_push_agent(service_env):
+    """没有 push_agent 时，非 Stremio 调用仍保留 push:// 原始地址，
+    playable_only 再把它过滤掉。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "夸克影视[盘](DS)", "api": "http://drpys.test/api/pan",
+                 "searchable": True}]})
+        if params.get("ac") == "detail":
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "奥德赛", "vod_play_from": "夸克",
+                "vod_play_url": "夸克网盘$push://https://pan.quark.cn/s/share123"}]})
+        if "play" in params:
+            return httpx.Response(200, json={
+                "parse": 0, "url": "push://https://pan.quark.cn/s/share123"})
+        return httpx.Response(200, json={
+            "list": [{"vod_id": "v1", "vod_name": "奥德赛"}]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    api = await svc.search("奥德赛", limit=1, max_links=2, use_cache=False)
+    assert api["links"][0]["url"] == "push://https://pan.quark.cn/s/share123"
+
+    stremio = await svc.search("奥德赛", limit=1, max_links=2, use_cache=False,
+                               playable_only=True)
+    assert stremio["links"] == []
+    assert stremio["sources"] == []
 
 
 @pytest.mark.asyncio

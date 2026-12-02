@@ -243,6 +243,159 @@ def format_score(url: str, label: str = "") -> int:
 
 
 
+# ---------- 播放响应 → 播放直链 ----------
+
+# 网盘源（夸克等）的播放响应里会同时给出直链和 /mediaProxy 中转线路；
+# 中转线路让视频字节经过 drpys，这里只取不经过服务器的直链。
+_MEDIA_PROXY_MARK = "/mediaproxy"
+_PUSH_PREFIX = "push://"
+_DIRECT_LINE_RE = re.compile(r"(?:无限|原画|4k|uhd|蓝光)", re.IGNORECASE)
+
+# push_agent 在服务端拉取网盘文件列表、换取带签名的 CDN 直链常需 7s 以上，
+# 远慢于普通搜索请求；若沿用 DRPYS_TIMEOUT（用户常设 5s）会整批超时失败。
+# 给 push 解析单独放宽即可：取链在 Stremio 超时后仍在后台继续，慢一点没关系。
+PUSH_RESOLVE_TIMEOUT = 20.0
+
+
+def strip_url_fragment(url: str) -> str:
+    """去掉播放器提示片段（如 #isVideo=true##fastPlayMode##threads=20#）。
+
+    夸克 CDN 带上 #isVideo 之类的片段会返回 403，请求前必须去掉。
+    """
+    return str(url or "").split("#", 1)[0].strip()
+
+
+def iter_played_urls(value) -> list:
+    """把播放响应的 url 字段拆成 (线路名, 原始地址) 列表。
+
+    drpys 常见格式是扁平数组 ``[名称, 地址, 名称, 地址, ...]``；也有单字符串、
+    纯地址数组或 ``[{name, url}]`` 对象数组，这里统一处理。
+    """
+    result: list = []
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            result.append(("", text))
+        return result
+    if not isinstance(value, (list, tuple)):
+        return result
+    pending = ""
+    for item in value:
+        if isinstance(item, dict):
+            url = str(item.get("url") or "").strip()
+            if url:
+                result.append((str(item.get("name") or item.get("title") or ""),
+                               url))
+            continue
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if text.lower().startswith(("http://", "https://", "push://")):
+            result.append((pending, text))
+            pending = ""
+        else:
+            pending = text
+    return result
+
+
+def pick_direct_url(played: dict) -> tuple | None:
+    """从播放响应里挑一条不经 /mediaProxy 中转的可播放直链。
+
+    返回 (线路名, 地址)；没有可用直链时返回 None。
+    """
+    if not isinstance(played, dict):
+        return None
+    candidates: list = []
+    for label, raw in iter_played_urls(played.get("url")):
+        url = strip_url_fragment(raw)
+        if not is_playable_url(url) or _MEDIA_PROXY_MARK in url.lower():
+            continue
+        candidates.append((label, url))
+    if not candidates:
+        return None
+
+    def score(pair):
+        label, url = pair
+        return (1 if _DIRECT_LINE_RE.search(label) else 0,
+                format_score(url, label))
+
+    return max(candidates, key=score)
+
+
+def push_share_url(played: dict) -> str:
+    """播放响应若返回 push://<分享链接>，取出其中的分享链接。"""
+    if not isinstance(played, dict):
+        return ""
+    for _label, raw in iter_played_urls(played.get("url")):
+        text = str(raw or "").strip()
+        if text.lower().startswith(_PUSH_PREFIX):
+            return text[len(_PUSH_PREFIX):].strip()
+    return ""
+
+
+def raw_played_url(played: dict) -> str:
+    """播放响应的原始地址（不做可播性过滤）。
+
+    非 Stremio 的 API 调用仍保留 magnet: 等地址，交给 playable_only 再过滤。
+    """
+    if not isinstance(played, dict):
+        return ""
+    value = played.get("url")
+    if isinstance(value, str):
+        return value.strip()
+    for _label, raw in iter_played_urls(value):
+        return raw.strip()
+    return ""
+
+
+async def _resolve_push_played(client: httpx.AsyncClient, push_api: str,
+                               push_extend: str, share_url: str, timeout: float,
+                               episode: int | None = None,
+                               season: int | None = None):
+    """push:// 分享链接 → push_agent 详情 → 播放。
+
+    网盘分享常是整部剧/多季合集，播放项标题带 SxxExx；episode/season 非空时
+    只挑目标集，避免“要第 5 季却拿到第 1 季第 1 集”这类错集。
+
+    返回 (线路, 标题, 播放ID, 播放响应)；失败返回 None。
+    """
+    if not push_api or not share_url.startswith(("http://", "https://")):
+        return None
+    resolve_timeout = max(timeout, PUSH_RESOLVE_TIMEOUT)
+    try:
+        detail = await http_json(
+            client, api_url(push_api, push_extend, ac="vod", ids=share_url),
+            timeout=resolve_timeout)
+    except Exception as exc:
+        log.info("push_agent 解析分享失败：%s", exc)
+        return None
+    vod_list = detail.get("list") if isinstance(detail, dict) else None
+    vod = vod_list[0] if isinstance(vod_list, list) and vod_list else {}
+    if not isinstance(vod, dict):
+        return None
+    for flag, play_title, play_id in parse_play_items(vod):
+        if is_extra_feature(play_title):
+            continue
+        info = name_parser.parse(str(play_title or ""))
+        if episode is not None and info.episode != episode:
+            continue
+        # 只有文件标题里真的带季号且与目标不符时才排除；无法解析季号时放行，
+        # 避免把 IMDb 单集命名不规范但确实是目标集的链接误杀。
+        if season is not None and info.season is not None \
+                and info.season != season:
+            continue
+        try:
+            played = await http_json(
+                client, api_url(push_api, push_extend, flag=flag, play=play_id),
+                timeout=resolve_timeout)
+        except Exception as exc:
+            log.info("push_agent 播放解析失败：%s", exc)
+            continue
+        if isinstance(played, dict) and pick_direct_url(played):
+            return flag, play_title, play_id, played
+    return None
+
+
 def api_url(api: str, extend: str = "", **params) -> str:
     """给 drpys API 加参数；模板源的 ext 必须作为 extend 回传。"""
     if extend:
@@ -574,10 +727,15 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
                         search_headers: dict | None = None,
                         extend: str = "",
                         playable_only: bool = False,
-                        episode: int | None = None) -> list[DirectPlayLink]:
+                        episode: int | None = None,
+                        season: int | None = None,
+                        push_api: str = "",
+                        push_extend: str = "") -> list[DirectPlayLink]:
     """取详情并把每个播放项换成真实直链。
 
     episode 非空时只解析当前集，避免为一整季的其它集发几十个播放请求。
+    push_api 非空时，播放项返回的 push://<分享链接> 会转交 push_agent 解析，
+    以便网盘源也能产出真正可播放的 CDN 直链（含 header.Cookie）。
     """
     detail = await http_json(client, api_url(api, extend, ac="detail", ids=vod_id),
                              timeout=timeout)
@@ -591,7 +749,11 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
             break
         if is_extra_feature(play_title):
             continue
-        if episode is not None \
+        # 网盘源的播放项是“夸克网盘$push://<分享链接>”，标题里没有集号；
+        # 真正的集号要等 push_agent 解析出文件列表后才知道，所以这里不能按集号
+        # 提前丢弃，否则整季的网盘源都会被过滤掉。集号过滤交给 _resolve_push_played。
+        is_push = str(play_id or "").strip().lower().startswith(_PUSH_PREFIX)
+        if episode is not None and not is_push \
                 and name_parser.parse(str(play_title or "")).episode != episode:
             continue
         try:
@@ -602,9 +764,33 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
             continue
         if not isinstance(played, dict):
             continue
-        url = played.get("url")
-        if not url:
+        played_chain = [played]
+        picked = pick_direct_url(played)
+        if picked is None:
+            # 网盘模板源在播放阶段只返回 push://<分享链接>，需要再经 push_agent
+            # （源名「推送」）解析出文件 token 并换成带签名的 CDN 直链。
+            share = push_share_url(played)
+            if share and push_api:
+                pushed = await _resolve_push_played(
+                    client, push_api, push_extend, share, timeout,
+                    episode=episode, season=season)
+                if pushed is not None:
+                    flag, play_title, play_id, push_played = pushed
+                    played_chain.append(push_played)
+                    picked = pick_direct_url(push_played)
+            if picked is None:
+                # 保留旧行为：magnet 等非 http 地址在非 Stremio 兜底时仍可返回，
+                # 由 playable_only 决定是否过滤。
+                raw = raw_played_url(played)
+                if raw:
+                    picked = ("", raw)
+        if picked is None:
             continue
+        _label, url = picked
+        header_sources = [search_headers, vod.get("headers"), vod.get("header")]
+        for response in played_chain:
+            header_sources.append(response.get("headers"))
+            header_sources.append(response.get("header"))
         item = {
             "source": site_name,
             "title": title,
@@ -612,12 +798,10 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
             "play_from": flag,
             "play_title": play_title,
             "play_id": play_id,
-            "parse": played.get("parse", 0),
+            "parse": played_chain[-1].get("parse", 0),
             "url": url,
-            "headers": extract_headers(search_headers, vod.get("headers"),
-                                       vod.get("header"), played.get("headers"),
-                                       played.get("header")),
-            "meta": extract_api_meta(vod, played),
+            "headers": extract_headers(*header_sources),
+            "meta": extract_api_meta(vod, *played_chain),
             "check": None,
         }
         if is_direct_link(item) and (not playable_only
@@ -666,7 +850,9 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
                                keyword: str | None = None,
                                year: int | None = None,
                                episode: int | None = None,
-                               concurrency: int = 6) -> list[DirectPlayLink]:
+                               concurrency: int = 6,
+                               push_api: str = "",
+                               push_extend: str = "") -> list[DirectPlayLink]:
     """解析单个源前 item_limit 个候选，最终最多保留 cap 条直链。
 
     item_limit 限制“进一步抓取多少个搜索结果条目”（如一部剧的多季），
@@ -710,7 +896,9 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
                     client, candidate["source"], candidate["api"],
                     candidate["vod_id"], candidate["title"], timeout, cap,
                     candidate["headers"], candidate.get("extend", ""),
-                    playable_only=playable_only, episode=episode)
+                    playable_only=playable_only, episode=episode,
+                    season=season,
+                    push_api=push_api, push_extend=push_extend)
             except Exception as exc:
                 log.info("%s / %s 取详情失败：%s", candidate["source"],
                          candidate["title"], exc)
