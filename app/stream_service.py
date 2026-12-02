@@ -318,15 +318,22 @@ class StreamService:
                 summary = f"{movie} · {play_title}"
             detail = "\n".join(lines[1:])   # 首行是源名，已由 name 展示
             title = f"{summary[:200]}\n{detail}" if summary else detail
+            hints = {
+                "notWebReady": True,
+                "bingeGroup": f"drpys-{source}-{link.get('title') or ''}"[:120],
+            }
+            # Stremio 只要发现 behaviorHints.proxyHeaders 存在（哪怕 request 是空对象），
+            # 就会把直链改写成 127.0.0.1:11470/proxy/d=... 走本地代理；而代理转发
+            # 相对路径的 HLS（master → 变体、跨域分片）容易失败。源本身不要求任何
+            # 请求头时不要发这个字段，让 Stremio 像 Nuvio 一样直接播放。
+            request_headers = link.get("headers")
+            if isinstance(request_headers, dict) and request_headers:
+                hints["proxyHeaders"] = {"request": request_headers}
             streams.append({
                 "url": url,
                 "name": f"drpys · {source}"[:80],
                 "title": title,
-                "behaviorHints": {
-                    "notWebReady": True,
-                    "bingeGroup": f"drpys-{source}-{link.get('title') or ''}"[:120],
-                    "proxyHeaders": {"request": link.get("headers") or {}},
-                },
+                "behaviorHints": hints,
             })
             if len(streams) >= want:
                 break

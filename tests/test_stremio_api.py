@@ -139,6 +139,22 @@ def test_stream_movie_hit(monkeypatch):
     assert FakePlayUrlService.last_kwargs["playable_only"] is True
 
 
+def test_stream_without_headers_skips_stremio_proxy(monkeypatch):
+    """没有请求头时不能发 proxyHeaders：否则 Stremio 会改写成
+    127.0.0.1:11470/proxy/d=... 走本地代理，相对路径的 HLS 可能无法播放。"""
+    links = [{"source": "源A", "title": "The Avengers",
+              "url": "https://media.test/1.mp4", "headers": {}, "check": None}]
+    _, user = patch_service(monkeypatch, links,
+                            {"imdb_id": "tt0848228", "name": "The Avengers",
+                             "type": "movie", "releaseInfo": "2012"})
+    r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0848228.json")
+    assert r.status_code == 200
+    s = r.json()["streams"][0]
+    assert s["url"] == "https://media.test/1.mp4"
+    assert "proxyHeaders" not in s["behaviorHints"]
+    assert s["behaviorHints"]["notWebReady"] is True
+
+
 def test_stream_series_episode_match(monkeypatch):
     links = [
         {"source": "源A", "title": "余罪 第1集", "play_title": "第1集",
