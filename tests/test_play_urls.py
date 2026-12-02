@@ -655,6 +655,22 @@ def test_sort_links_prefers_checked_and_higher_quality():
     ]
 
 
+def test_sort_links_prefers_known_resolution_on_equal_quality():
+    links = [
+        {"title": "奥德赛", "play_title": "蓝光", "source": "源A",
+         "url": "https://media.test/unknown.m3u8",
+         "check": {"ok": True, "meta": {}}},
+        {"title": "奥德赛", "play_title": "蓝光", "source": "源B",
+         "url": "https://media.test/known.m3u8",
+         "check": {"ok": True, "meta": {"resolution": "1920x1080"}}},
+    ]
+    ordered = sort_links(links, ["奥德赛"], source_order=["源A", "源B"])
+    assert [link["url"] for link in ordered] == [
+        "https://media.test/known.m3u8",
+        "https://media.test/unknown.m3u8",
+    ]
+
+
 def test_sort_links_prefers_config_source_order_on_equal_quality():
     links = [
         {"title": "奥德赛", "source": "源B", "url": "https://media.test/b.m3u8"},

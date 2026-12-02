@@ -74,7 +74,9 @@ def sort_links(links: list, keywords, source_order=None) -> list:
         match = (min(dc.title_score(title, word) for word in words)
                  if words else 3)
         source_rank = order.get(str(link.get("source") or ""), len(order))
-        return (-check_rank, match, -quality, source_rank,
+        # 同画质时，有 HLS 实际分辨率的链接优先于只靠文字标签的同分链接
+        resolution_rank = 0 if actual_quality is not None else 1
+        return (-check_rank, match, -quality, resolution_rank, source_rank,
                 -dc.parse_size(meta.get("size")),
                 -dc.parse_duration(meta.get("duration")),
                 -fmt, str(link.get("url") or ""))
