@@ -210,9 +210,9 @@ class PlayUrlService:
             sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v11：严格片名/年份/集数过滤，缓存按季、集、年份和达标数量隔离；
-        # v10 旧缓存没有 HLS master 实际分辨率，无法按真实画质排序，整体失效。
-        cache_key = (f"drpys:v11:{normalized_keyword}"
+        # v12：严格片名/年份/集数过滤，缓存按季、集、年份和达标数量隔离；
+        # v11 只验证到播放列表，未校验首个分片，分片全挂的源被误判为可播，整体失效。
+        cache_key = (f"drpys:v12:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
                      f"|p{int(playable_only)}|s{season if season is not None else ''}"

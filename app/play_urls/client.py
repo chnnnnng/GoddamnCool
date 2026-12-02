@@ -931,6 +931,106 @@ def _parse_m3u8_segments(text: str, base_url: str) -> list:
     return urls
 
 
+_SEGMENT_PROBE_BYTES = 1024
+
+
+async def _fetch_playlist_text(client: httpx.AsyncClient, url: str,
+                               request_headers: dict, timeout: float,
+                               depth: int = 0) -> tuple[str | None, int | None, bool]:
+    """GET 播放列表正文并手动跟随安全重定向，返回 (正文, 状态码, 是否完整)。"""
+    if not await _is_public_http_url(url):
+        return None, None, False
+    headers = {k: v for k, v in (request_headers or {}).items()
+               if str(k).lower() != "range"}
+    try:
+        async with client.stream("GET", url, headers=headers,
+                                 timeout=timeout) as resp:
+            status = resp.status_code
+            if 300 <= status < 400:
+                if depth >= 2:
+                    return None, status, False
+                location = resp.headers.get("location")
+                target = urljoin(url, location) if location else ""
+                if not target or not await _is_public_http_url(target):
+                    return None, status, False
+                return await _fetch_playlist_text(
+                    client, target, request_headers, timeout, depth + 1)
+            if status >= 400:
+                return None, status, False
+            raw = await _read_limited(resp, _M3U8_META_LIMIT)
+    except Exception:
+        return None, None, False
+    text = raw.decode("utf-8", "replace")
+    if "#EXTM3U" not in text.lstrip("\ufeff \t\r\n")[:4096]:
+        return None, status, False
+    complete = "#EXT-X-ENDLIST" in text or len(raw) < _M3U8_META_LIMIT
+    return text, status, complete
+
+
+async def _probe_segment(client: httpx.AsyncClient, url: str,
+                         request_headers: dict, timeout: float,
+                         depth: int = 0, use_range: bool = True) -> dict:
+    """GET 首个分片前 1KB，确认不是 4xx/5xx、HTML 错误页或空响应。"""
+    if not await _is_public_http_url(url):
+        return {"ok": False, "status": None, "error": "首个分片不是公网地址"}
+    headers = {k: v for k, v in (request_headers or {}).items()
+               if str(k).lower() != "range"}
+    if use_range:
+        headers["Range"] = f"bytes=0-{_SEGMENT_PROBE_BYTES - 1}"
+    try:
+        async with client.stream("GET", url, headers=headers,
+                                 timeout=timeout) as resp:
+            status = resp.status_code
+            if 300 <= status < 400:
+                if depth >= 2:
+                    return {"ok": False, "status": status, "error": "首个分片重定向次数过多"}
+                location = resp.headers.get("location")
+                target = urljoin(url, location) if location else ""
+                if not target or not await _is_public_http_url(target):
+                    return {"ok": False, "status": status, "error": "首个分片重定向目标不可用"}
+                return await _probe_segment(
+                    client, target, request_headers, timeout, depth + 1, use_range)
+            if status in (400, 416) and use_range:
+                # 个别 CDN 不支持 Range，退化为普通 GET 再读 1KB。
+                return await _probe_segment(
+                    client, url, request_headers, timeout, depth, use_range=False)
+            if status >= 400:
+                return {"ok": False, "status": status,
+                        "error": f"首个分片 HTTP {status}"}
+            if looks_like_webpage(url, resp.headers.get("content-type")):
+                return {"ok": False, "status": status,
+                        "error": "首个分片是网页而不是视频"}
+            chunk = await _read_limited(resp, _SEGMENT_PROBE_BYTES)
+            if not chunk:
+                return {"ok": False, "status": status, "error": "首个分片为空"}
+            return {"ok": True, "status": status, "error": None}
+    except Exception as exc:
+        return {"ok": False, "status": None, "error": f"首个分片不可用：{exc}"}
+
+
+async def _validate_first_segment(client: httpx.AsyncClient, url: str, text: str,
+                                  request_headers: dict, timeout: float,
+                                  depth: int = 0) -> dict | None:
+    """校验媒体播放列表的首个分片；无法定位分片时返回 None（保持旧行为）。"""
+    if "#EXT-X-STREAM-INF" in text and "#EXTINF" not in text:
+        if depth >= 1:
+            return None
+        variant = _pick_variant(text, url)
+        if not variant:
+            return None
+        variant_text, status, _ = await _fetch_playlist_text(
+            client, variant["url"], request_headers, timeout)
+        if variant_text is None:
+            return {"ok": False, "status": status,
+                    "error": "播放列表变体不可读"}
+        return await _validate_first_segment(
+            client, variant["url"], variant_text, request_headers, timeout, depth + 1)
+    segments = _parse_m3u8_segments(text, url)
+    if not segments:
+        return None
+    return await _probe_segment(client, segments[0], request_headers, timeout)
+
+
 async def _estimate_playlist_size(client: httpx.AsyncClient, segments: list,
                                   request_headers: dict, timeout: float) -> str | None:
     """HLS 是分片流，没有单一文件大小：抽样 HEAD 前几个分片按均大小估算总量。"""
@@ -1101,15 +1201,42 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                                     return {"ok": False, "status": status,
                                             "error": "不是有效的 HLS 播放列表",
                                             "meta": {}, "ms": int((time.monotonic() - started) * 1000)}
-                                # master 里声明的真实分辨率对 Stremio 排序也有用，
-                                # 即使 metadata=False 也要解析（不再额外请求变体）。
+                                playlist_url, playlist_text = url, text
+                                playlist_complete = (
+                                    "#EXT-X-ENDLIST" in text
+                                    or len(raw) < playlist_limit)
+                                # master 里的 RESOLUTION 和变体分片都要检查：
+                                # 只看 master 会把「播放列表正常、分片全挂」的源判为可播。
                                 variant = _pick_variant(text, url)
-                                if variant and variant.get("resolution"):
-                                    meta["resolution"] = variant["resolution"]
+                                if variant:
+                                    if variant.get("resolution"):
+                                        meta["resolution"] = variant["resolution"]
+                                    variant_text, variant_status, variant_complete = (
+                                        await _fetch_playlist_text(
+                                            client, variant["url"],
+                                            request_headers, timeout))
+                                    if variant_text is None:
+                                        return {"ok": False,
+                                                "status": variant_status or status,
+                                                "error": "播放列表变体不可读",
+                                                "meta": meta,
+                                                "ms": int((time.monotonic() - started) * 1000)}
+                                    playlist_url = variant["url"]
+                                    playlist_text = variant_text
+                                    playlist_complete = variant_complete
+                                segment = await _validate_first_segment(
+                                    client, playlist_url, playlist_text,
+                                    request_headers, timeout)
+                                if segment is not None and not segment.get("ok"):
+                                    return {"ok": False,
+                                            "status": segment.get("status") or status,
+                                            "error": segment.get("error") or "首个分片不可用",
+                                            "meta": meta,
+                                            "ms": int((time.monotonic() - started) * 1000)}
                                 if metadata:
                                     meta.update(await _read_m3u8_meta(
-                                        client, url, request_headers, timeout, text,
-                                        "#EXT-X-ENDLIST" in text or len(raw) < playlist_limit))
+                                        client, playlist_url, request_headers,
+                                        timeout, playlist_text, playlist_complete))
                             # 极少数源对 GET 返回空 206；HEAD 已证明可达，无法进一步验证时按可播放处理
                         elif is_mp4:
                             duration = _parse_mp4_duration(

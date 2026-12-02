@@ -475,6 +475,10 @@ async def test_check_link_m3u8_duration_and_partial_length(monkeypatch):
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path in ("/a.ts", "/b.ts"):
+            if request.method == "GET":
+                return httpx.Response(206, headers={"Content-Length": "1024",
+                                                    "Content-Type": "video/mp2t"},
+                                      content=b"\x47" * 1024)
             return httpx.Response(200, headers={"Content-Length": "524288"})
         if request.method == "HEAD":
             return httpx.Response(200, headers=playlist_headers)
@@ -539,6 +543,9 @@ async def test_check_link_master_playlist_uses_highest_resolution(monkeypatch):
         if path == "/high/index.m3u8":
             return httpx.Response(200, content=media)
         if path == "/high/seg.ts":
+            if request.method == "GET":
+                return httpx.Response(206, headers={"Content-Type": "video/mp2t"},
+                                      content=b"\x47" * 1024)
             return httpx.Response(200, headers={"Content-Length": "524288"})
         return httpx.Response(404)
 
@@ -553,24 +560,30 @@ async def test_check_link_master_playlist_uses_highest_resolution(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_check_link_master_resolution_without_metadata(monkeypatch):
-    """Stremio 检查用 metadata=False，也要从 master 读分辨率，但不请求变体。"""
+    """Stremio 用 metadata=False 也要校验变体首分片，但不做时长/大小元数据请求。"""
     async def public(url):
         return True
 
     monkeypatch.setattr(dc, "_is_public_http_url", public)
-    requested: list[str] = []
+    requested: list[tuple[str, str]] = []
     master = (b"#EXTM3U\n"
               b"#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1920x1080\n"
               b"high/index.m3u8\n")
+    media = b"#EXTM3U\n#EXTINF:600,\nseg.ts\n#EXT-X-ENDLIST\n"
 
     def handler(request: httpx.Request) -> httpx.Response:
-        requested.append(request.url.path)
-        if request.method == "HEAD":
-            return httpx.Response(200, headers={
-                "Content-Type": "application/vnd.apple.mpegurl"})
+        requested.append((request.method, request.url.path))
         if request.url.path == "/index.m3u8":
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={
+                    "Content-Type": "application/vnd.apple.mpegurl"})
             return httpx.Response(200, content=master)
-        return httpx.Response(200, content=b"#EXTM3U\n")
+        if request.url.path == "/high/index.m3u8":
+            return httpx.Response(200, content=media)
+        if request.url.path == "/high/seg.ts":
+            return httpx.Response(206, headers={"Content-Type": "video/mp2t"},
+                                  content=b"\x47" * 1024)
+        return httpx.Response(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
                                  follow_redirects=False) as check_client:
@@ -579,7 +592,11 @@ async def test_check_link_master_resolution_without_metadata(monkeypatch):
                                      metadata=False)
     assert result["ok"] is True
     assert result["meta"]["resolution"] == "1920x1080"
-    assert "/high/index.m3u8" not in requested
+    assert ("GET", "/high/index.m3u8") in requested
+    assert ("GET", "/high/seg.ts") in requested
+    # metadata=False 不估算时长/大小，因此不会对分片发 HEAD
+    assert not any(method == "HEAD" and path == "/high/seg.ts"
+                   for method, path in requested)
 
 
 @pytest.mark.asyncio
@@ -600,6 +617,9 @@ async def test_check_link_master_playlist_uses_best_variant(monkeypatch):
         if path == "/high/index.m3u8":
             return httpx.Response(200, content=media)
         if path == "/high/seg.ts":
+            if request.method == "GET":
+                return httpx.Response(206, headers={"Content-Type": "video/mp2t"},
+                                      content=b"\x47" * 1024)
             return httpx.Response(200, headers={"Content-Length": "524288"})
         return httpx.Response(404)
 
@@ -609,6 +629,96 @@ async def test_check_link_master_playlist_uses_best_variant(monkeypatch):
                                      "https://media.test/index.m3u8", {}, 2.0)
     assert result["ok"] is True
     assert result["meta"] == {"duration": "10:00", "size": "约 512.0KB"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [False, True])
+async def test_check_link_rejects_hls_when_first_segment_fails(monkeypatch, metadata):
+    """master/变体播放列表都正常，但首个分片 502：不能再判为可播放。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    master = (b"#EXTM3U\n"
+              b"#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n"
+              b"2000kb/hls/index.m3u8\n")
+    media = (b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n"
+             b"#EXTINF:2.085,\n6Qta7pRJ.ts\n#EXT-X-ENDLIST\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/20241011/QFGRoztl/index.m3u8":
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={
+                    "Content-Type": "application/vnd.apple.mpegurl"})
+            return httpx.Response(200, content=master)
+        if path == "/20241011/QFGRoztl/2000kb/hls/index.m3u8":
+            return httpx.Response(200, content=media)
+        if path.endswith("/6Qta7pRJ.ts"):
+            return httpx.Response(502, headers={"Content-Type": "text/html"},
+                                  content=b"<html><body>502 Bad Gateway</body></html>")
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/20241011/QFGRoztl/index.m3u8",
+                                     {}, 2.0, metadata=metadata)
+    assert result["ok"] is False
+    assert "首个分片" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_check_link_rejects_html_first_segment(monkeypatch):
+    """首个分片返回 HTML 错误页时，即使状态码 200 也不能算可播。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    playlist = b"#EXTM3U\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v.m3u8":
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={
+                    "Content-Type": "application/vnd.apple.mpegurl"})
+            return httpx.Response(200, content=playlist)
+        return httpx.Response(200, headers={"Content-Type": "text/html; charset=utf-8"},
+                              content=b"<html><body>not found</body></html>")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/v.m3u8", {}, 2.0)
+    assert result["ok"] is False
+    assert "网页" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_check_link_segment_falls_back_without_range(monkeypatch):
+    """个别 CDN 不支持 Range（416），改用普通 GET 仍能完成首分片校验。"""
+    async def public(url):
+        return True
+
+    monkeypatch.setattr(dc, "_is_public_http_url", public)
+    playlist = b"#EXTM3U\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v.m3u8":
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={
+                    "Content-Type": "application/vnd.apple.mpegurl"})
+            return httpx.Response(200, content=playlist)
+        if request.headers.get("range"):
+            return httpx.Response(416)
+        return httpx.Response(200, headers={"Content-Type": "video/mp2t"},
+                              content=b"\x47" * 1024)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 follow_redirects=False) as check_client:
+        result = await dc.check_link(check_client,
+                                     "https://media.test/v.m3u8", {}, 2.0)
+    assert result["ok"] is True
 
 
 def test_sort_links_by_match_then_size_then_duration():
