@@ -1233,6 +1233,14 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                                             "error": segment.get("error") or "首个分片不可用",
                                             "meta": meta,
                                             "ms": int((time.monotonic() - started) * 1000)}
+                                # 播放列表完整时顺便累加时长；Stremio 路径
+                                # 虽然 metadata=False，也需要时长来识别残缺片源。
+                                if playlist_complete:
+                                    playlist_duration = _parse_m3u8_duration(
+                                        playlist_text)
+                                    if playlist_duration:
+                                        meta["duration"] = format_duration(
+                                            playlist_duration)
                                 if metadata:
                                     meta.update(await _read_m3u8_meta(
                                         client, playlist_url, request_headers,

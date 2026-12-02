@@ -11,7 +11,8 @@ from . import config, settings
 from .meta import get_meta_provider
 from .meta.base import VideoMeta
 from .name_parser import parser as name_parser
-from .play_urls.client import format_label, is_playable_url, is_title_relevant
+from .play_urls.client import (format_label, is_playable_url, is_title_relevant,
+                               parse_duration)
 from .play_urls.service import PlayUrlService, sort_links
 
 log = logging.getLogger(__name__)
@@ -66,6 +67,55 @@ def _drpys_meta_line(link: dict) -> str:
         if text:
             parts.append(f"{label}：{text}")
     return "元数据：" + " · ".join(parts) if parts else ""
+
+
+# 上下部/前后篇等分片标题不参与整片时长比较，否则会把正常的两段片源误杀。
+_PART_LABEL_RE = re.compile(
+    r"(?:上部|下部|上集|下集|前篇|后篇|"
+    r"[\(（]\s*[上下]\s*[\)）]|"
+    r"\b(?:part|cd)\s*[12]\b)",
+    re.IGNORECASE)
+# 允许片源比 TMDB 片长略短（片头片尾、版本差异）；低于 60% 视为残缺。
+_MIN_DURATION_RATIO = 0.6
+
+
+def _runtime_seconds(meta: VideoMeta) -> float:
+    """把 TMDB 的分钟数（"169"）或 "2h49m" / "2:49:00" 统一成秒。"""
+    raw = str(getattr(meta, "runtime", "") or "").strip()
+    if not raw:
+        return 0.0
+    if ":" in raw:
+        return parse_duration(raw)
+    hours = re.search(r"(\d+(?:\.\d+)?)\s*(?:h|hr|小时)", raw, re.IGNORECASE)
+    minutes = re.search(r"(\d+(?:\.\d+)?)\s*(?:m|min|分钟|分)", raw, re.IGNORECASE)
+    if hours or minutes:
+        return ((float(hours.group(1)) * 3600 if hours else 0.0)
+                + (float(minutes.group(1)) * 60 if minutes else 0.0))
+    match = re.search(r"(\d+(?:\.\d+)?)", raw)
+    return float(match.group(1)) * 60 if match else 0.0
+
+
+def _drpys_duration_matches(link: dict, meta: VideoMeta, vtype: str) -> bool:
+    """电影实际时长明显短于 TMDB 片长时视为残缺片源。
+
+    只对电影生效；剧集按集取链，TMDB 的 runtime 不一定是单集时长。
+    取不到实际时长或片长时放行，避免误杀。
+    """
+    if vtype != "movie":
+        return True
+    expected = _runtime_seconds(meta)
+    if expected <= 0:
+        return True
+    check = link.get("check")
+    if not isinstance(check, dict):
+        return True
+    actual = parse_duration((check.get("meta") or {}).get("duration"))
+    if actual <= 0:
+        return True
+    label = f"{link.get('play_title') or ''} {link.get('title') or ''}"
+    if _PART_LABEL_RE.search(label):
+        return True
+    return actual >= expected * _MIN_DURATION_RATIO
 
 
 def parse_video_id(video_id: str) -> tuple[str, int | None, int | None]:
@@ -235,6 +285,8 @@ class StreamService:
             if do_check and (not isinstance(check, dict) or check.get("ok") is not True):
                 continue
             if not self._drpys_title_matches(link, meta):
+                continue
+            if not _drpys_duration_matches(link, meta, vtype):
                 continue
             if vtype == "series" and not self._drpys_episode_match(
                     link, season, episode):

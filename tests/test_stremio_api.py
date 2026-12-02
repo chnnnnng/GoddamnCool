@@ -263,3 +263,36 @@ def test_drpys_meta_line():
     assert "实际分辨率：1920x1080" in line
     assert "年份：2024" in line
     assert "格式：MP4" in line
+
+
+def test_drpys_duration_matches_expected_movie_runtime():
+    """星际穿越片长 169 分钟：只有 1:25:26 的残缺源应被过滤。"""
+    meta = VideoMeta({"name": "星际穿越", "type": "movie", "runtime": "169"})
+    link = {"title": "星际穿越", "play_title": "HD中字",
+            "check": {"ok": True, "meta": {"duration": "1:25:26"}}}
+    assert not ss._drpys_duration_matches(link, meta, "movie")
+    link["check"]["meta"]["duration"] = "2:49:04"
+    assert ss._drpys_duration_matches(link, meta, "movie")
+
+
+def test_drpys_duration_keeps_multipart_and_unknown_sources():
+    meta = VideoMeta({"name": "星际穿越", "type": "movie", "runtime": "169"})
+    half = {"title": "星际穿越", "play_title": "正片(上)",
+            "check": {"ok": True, "meta": {"duration": "1:25:26"}}}
+    assert ss._drpys_duration_matches(half, meta, "movie")
+    unknown = {"title": "星际穿越", "play_title": "HD中字",
+               "check": {"ok": True, "meta": {}}}
+    assert ss._drpys_duration_matches(unknown, meta, "movie")
+    no_runtime = VideoMeta({"name": "星际穿越", "type": "movie"})
+    assert ss._drpys_duration_matches(
+        {"title": "星际穿越", "play_title": "HD中字",
+         "check": {"ok": True, "meta": {"duration": "1:25:26"}}},
+        no_runtime, "movie")
+    assert ss._drpys_duration_matches(half, meta, "series")
+
+
+def test_runtime_seconds_accepts_minutes_and_hours():
+    assert ss._runtime_seconds(VideoMeta({"runtime": "169"})) == 169 * 60
+    assert ss._runtime_seconds(VideoMeta({"runtime": "2:49:00"})) == 169 * 60
+    assert ss._runtime_seconds(VideoMeta({"runtime": "2h 49m"})) == 169 * 60
+    assert ss._runtime_seconds(VideoMeta({"runtime": ""})) == 0

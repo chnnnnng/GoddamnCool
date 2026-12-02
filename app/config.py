@@ -29,7 +29,7 @@ BASE_URL: str = os.environ.get("BASE_URL", "").rstrip("/")
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 ADDON_ID = "community.goddamncool.stremio"
-ADDON_VERSION = "0.4.3"
+ADDON_VERSION = "0.4.4"
 # 产品名称：页面标题 / 顶栏品牌 / Stremio Add-on 名称统一使用（.env APP_NAME 可改）
 APP_NAME: str = os.environ.get("APP_NAME", "GoddamnCool!")
 ADDON_NAME = APP_NAME

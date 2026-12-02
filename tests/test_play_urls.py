@@ -592,6 +592,7 @@ async def test_check_link_master_resolution_without_metadata(monkeypatch):
                                      metadata=False)
     assert result["ok"] is True
     assert result["meta"]["resolution"] == "1920x1080"
+    assert result["meta"]["duration"] == "10:00"
     assert ("GET", "/high/index.m3u8") in requested
     assert ("GET", "/high/seg.ts") in requested
     # metadata=False 不估算时长/大小，因此不会对分片发 HEAD
