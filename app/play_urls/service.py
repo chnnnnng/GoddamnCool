@@ -224,10 +224,11 @@ class PlayUrlService:
             sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v15：播放响应里的本机代理线（百度源的 127.0.0.1:7777）会被剔除，
-        # 只保留 CDN 直链（夸克带 Cookie、百度带 netdisk UA）；v14 可能把百度
-        # 的本机代理线当成直链返回。
-        cache_key = (f"drpys:v15:{normalized_keyword}"
+        # v16：片名相关性过滤放宽（剧集非首播季的年份不再连坐否决、支持
+        # 「全N集/第N集全」后缀、剥离「动画：」等片头分类前缀）并串行化 push
+        # 解析，避免网盘限流导致好候选解析失败；v15 及以前的缓存可能漏掉有效
+        # 分享链接，作废重取。
+        cache_key = (f"drpys:v16:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
                      f"|p{int(playable_only)}|s{season if season is not None else ''}"

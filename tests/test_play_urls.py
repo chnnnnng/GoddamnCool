@@ -39,6 +39,17 @@ def test_strict_title_relevance_and_season_pack():
     assert not dc.is_title_relevant("怪奇物语，1985故事集", "怪奇物语", 2016)
     assert not dc.is_title_relevant("暗黑第1季 [怪奇物语]", "怪奇物语", 2016)
     assert not dc.is_title_relevant("复仇者联盟1", "复仇者联盟5")
+    # 剧集「第 N 季」的播出年晚于首播年属正常，不能连坐否决（否则后续季全被丢）
+    assert dc.is_title_relevant("瑞克和莫蒂 第九季（2026） 10集全", "瑞克和莫蒂", 2013)
+    assert dc.is_title_relevant(
+        "瑞克和莫蒂 第九季 Rick and Morty Season 9 (2026) [1080P] [全10集]",
+        "瑞克和莫蒂", 2013)
+    assert dc.is_title_relevant("[美漫] 瑞克和莫蒂 第九季 [附前8季] 全10集",
+                                "瑞克和莫蒂", 2013)
+    # 片头的分类前缀（动画：/美剧：等）不是片名
+    assert dc.is_title_relevant("动画：瑞克和莫蒂 第九季 10集全", "瑞克和莫蒂", 2013)
+    # 但比首播年更早的年份（同名前作/衍生）仍要否决
+    assert not dc.is_title_relevant("怪奇物语 (1985)", "怪奇物语", 2016)
     assert dc.is_season_pack("风骚律师 1-6季", "风骚律师")
     assert dc.is_season_pack("风骚律师 全六季", "风骚律师")
     assert not dc.is_season_pack("怪奇物语：1985故事集", "怪奇物语")
@@ -595,6 +606,76 @@ async def test_season_filter_skips_other_shows_and_falls_back_to_pack(service_en
                               season=4, use_cache=False)
     assert detail_ids == ["pack"]            # 没有第 4 季条目 → 合集兜底
     assert fourth["links"][0]["title"] == "风骚律师 1-6季"
+
+
+@pytest.mark.asyncio
+async def test_season_fallback_prefers_unlabeled_over_other_seasons(service_env):
+    """请求某季但源里没有该季条目时，优先抓未标季号的条目，不抓明确标了别的季的。
+
+    剧集季的播出年晚于首播年属正常（如《瑞克和莫蒂》2013 首播、第九季 2026），
+    这类条目要能通过片名过滤；但请求第 1 季时不能把它们当成第 1 季去解析。
+    """
+    detail_ids: list[str] = []
+    titles = {"v2013": "瑞克和莫蒂 (2013)", "v9": "瑞克和莫蒂 第九季 (2026)"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "源A", "api": "http://drpys.test/api/a", "searchable": True}]})
+        if "play" in params:
+            return httpx.Response(200, json={
+                "url": f"https://media.test/{params['play']}.mp4", "parse": 0})
+        if params.get("ac") == "detail":
+            vod_id = params["ids"]
+            detail_ids.append(vod_id)
+            return httpx.Response(200, json={"list": [{
+                "vod_name": titles[vod_id], "vod_play_from": "线路1",
+                "vod_play_url": f"第1集${vod_id}"}]})
+        return httpx.Response(200, json={"list": [
+            {"vod_id": "v9", "vod_name": "瑞克和莫蒂 第九季 (2026)"},
+            {"vod_id": "v2013", "vod_name": "瑞克和莫蒂 (2013)"},
+        ]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("瑞克和莫蒂", limit=2, max_links=4,
+                              season=1, year=2013, use_cache=False)
+    assert detail_ids == ["v2013"]           # 未标季号的整包优先，别的季不抓
+    assert [link["title"] for link in result["links"]] == ["瑞克和莫蒂 (2013)"]
+
+
+@pytest.mark.asyncio
+async def test_season_fallback_to_all_when_no_unlabeled(service_env):
+    """没有未标季号的条目时，仍退回抓全部片名相关条目（标题季号可能不可靠）。"""
+    detail_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "源A", "api": "http://drpys.test/api/a", "searchable": True}]})
+        if "play" in params:
+            return httpx.Response(200, json={
+                "url": f"https://media.test/{params['play']}.mp4", "parse": 0})
+        if params.get("ac") == "detail":
+            detail_ids.append(params["ids"])
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "风骚律师 第一季", "vod_play_from": "线路1",
+                "vod_play_url": f"第1集${params['ids']}"}]})
+        return httpx.Response(200, json={"list": [
+            {"vod_id": "s1", "vod_name": "风骚律师 第一季"},
+            {"vod_id": "s2", "vod_name": "风骚律师 第二季"},
+        ]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    await svc.search("风骚律师", limit=2, max_links=4, season=3, use_cache=False)
+    assert sorted(detail_ids) == ["s1", "s2"]
 
 
 @pytest.mark.asyncio

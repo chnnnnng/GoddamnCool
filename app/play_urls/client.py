@@ -299,6 +299,10 @@ def is_netdisk_link(link: dict) -> bool:
 # 远慢于普通搜索请求；若沿用 DRPYS_TIMEOUT（用户常设 5s）会整批超时失败。
 # 给 push 解析单独放宽即可：取链在 Stremio 超时后仍在后台继续，慢一点没关系。
 PUSH_RESOLVE_TIMEOUT = 20.0
+# push_agent（网盘解析）的并发数：并发解析多个分享会被百度/夸克限流、返回空文件
+# 列表，导致本该成功的候选拿不到直链。串行（1）实测最稳；调大反而更差，因为
+# 网盘对“同时解析”很敏感。代价是多分享时更慢（受 Stremio 约 9s 取链预算约束）。
+PUSH_CONCURRENCY = 1
 
 
 def strip_url_fragment(url: str) -> str:
@@ -401,14 +405,30 @@ def raw_played_url(played: dict) -> str:
 async def _resolve_push_played(client: httpx.AsyncClient, push_api: str,
                                push_extend: str, share_url: str, timeout: float,
                                episode: int | None = None,
-                               season: int | None = None):
+                               season: int | None = None,
+                               lock: "asyncio.Semaphore | None" = None):
     """push:// 分享链接 → push_agent 详情 → 播放。
 
     网盘分享常是整部剧/多季合集，播放项标题带 SxxExx；episode/season 非空时
     只挑目标集，避免“要第 5 季却拿到第 1 季第 1 集”这类错集。
 
+    lock 非空时串行化 push_agent 调用：百度/夸克在并发解析多个分享时会被限流，
+    返回空文件列表导致本该成功的候选拿不到直链。按搜索串行即可显著提高成功率。
+
     返回 (线路, 标题, 播放ID, 播放响应)；失败返回 None。
     """
+    if lock is None:
+        return await _push_played(client, push_api, push_extend, share_url,
+                                  timeout, episode, season)
+    async with lock:
+        return await _push_played(client, push_api, push_extend, share_url,
+                                  timeout, episode, season)
+
+
+async def _push_played(client: httpx.AsyncClient, push_api: str,
+                       push_extend: str, share_url: str, timeout: float,
+                       episode: int | None = None,
+                       season: int | None = None):
     if not push_api or not share_url.startswith(("http://", "https://")):
         return None
     resolve_timeout = max(timeout, PUSH_RESOLVE_TIMEOUT)
@@ -610,7 +630,7 @@ _BRACKET_SEGMENT_RE = re.compile(r"[【\[(（]([^】\])）)]{1,80})[】\])）]")
 # 注意归一化后标点已去除（如 web-dl → webdl、ddp5.1 → ddp51）。
 _ALLOWED_SUFFIX_RE = re.compile(
     r"(?:第?\d+(?:[-~至]\d+)?季|全(?:[一二两三四五六七八九十]+|\d*?)季|"
-    r"第?\d+部|第\d+集|"
+    r"第?\d+部|第?\d+集全?|全(?:[一二两三四五六七八九十]+|\d+)?集|"
     r"(?:s|season)\d+(?:e\d+)?|e\d+|ep\d+|\d+x\d+|"
     r"(?:19|20)\d{2}|\d{3,4}p|4k|hdr\d*|dovi?|\d+bit|60fps|120fps|"
     r"webdl|webrip|bluray|remux|bdrip|hdtv|dvdrip|"
@@ -625,9 +645,16 @@ _PACK_RANGE_RE = re.compile(
     r"s\d+\s*[-~]\s*s?\d+|全(?:[一二两三四五六七八九十]+|\d+)?季|全季)")
 
 
+# 片头常见的分类前缀（如「动画：瑞克和莫蒂」），不是片名的一部分。
+_LEADING_CATEGORY_RE = re.compile(
+    r"^\s*(?:动画片|动画|动漫|美漫|国漫|日漫|美剧|日剧|韩剧|欧美剧|国产剧|"
+    r"港剧|台剧|泰剧|短剧|电视剧|电影|纪录片|综艺)\s*[:：]\s*")
+
+
 def _base_title(title: str) -> str:
     """去掉方括号推荐位后的主标题；如「暗黑第1季 [怪奇物语]」只留「暗黑第1季」。"""
-    return _BRACKET_SEGMENT_RE.sub(" ", str(title or ""))
+    value = _LEADING_CATEGORY_RE.sub("", str(title or ""))
+    return _BRACKET_SEGMENT_RE.sub(" ", value)
 
 
 def is_title_relevant(title: str, keyword: str, year: int | None = None) -> bool:
@@ -647,7 +674,10 @@ def is_title_relevant(title: str, keyword: str, year: int | None = None) -> bool
         return False
     if year is not None:
         parsed_year = name_parser.parse(str(title or "")).year
-        if parsed_year and parsed_year != year:
+        # 只否决比目标更早的年份：剧集「第 N 季 (20xx)」里的年份是该季的播出年，
+        # 晚于首播年是正常的（如 2013 首播、第九季 2026）；而 1985 对 2016 这类
+        # 更早的年份往往是同名前作/衍生剧，仍要否决。
+        if parsed_year and parsed_year < year:
             return False
     suffix = text[len(word):]
     while suffix:
@@ -780,7 +810,9 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
                         episode: int | None = None,
                         season: int | None = None,
                         push_api: str = "",
-                        push_extend: str = "") -> list[DirectPlayLink]:
+                        push_extend: str = "",
+                        push_lock: "asyncio.Semaphore | None" = None
+                        ) -> list[DirectPlayLink]:
     """取详情并把每个播放项换成真实直链。
 
     episode 非空时只解析当前集，避免为一整季的其它集发几十个播放请求。
@@ -823,7 +855,7 @@ async def resolve_links(client: httpx.AsyncClient, site_name: str, api: str,
             if share and push_api:
                 pushed = await _resolve_push_played(
                     client, push_api, push_extend, share, timeout,
-                    episode=episode, season=season)
+                    episode=episode, season=season, lock=push_lock)
                 if pushed is not None:
                     flag, play_title, play_id, push_played = pushed
                     played_chain.append(push_played)
@@ -932,10 +964,13 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
         selected = matched or packs
         if not selected:
             # 搜索结果标题里的季号并不可靠：如 pansou 的「风骚律师 第一季」实际
-            # 是 S01-S06 全季合集。没有明确目标季、也没有合集标题时，退而抓取
-            # 全部片名相关条目，最终靠文件级季/集号过滤（push 由
-            # _resolve_push_played 处理，普通源由下方 season 过滤兜底）。
-            selected = [candidate for candidate, _value in tagged]
+            # 是 S01-S06 全季合集。没有明确目标季、也没有合集标题时，优先抓取
+            # 「没标季号」的条目——它最可能是整包/合集；明确标了别的季的条目先
+            # 不抓，避免把无关季拉进来白跑（网盘直链解析对并发敏感，多抓几条会
+            # 让目标条目解析失败）。一条未标季号的都没有时，才退回全部片名相关
+            # 条目，靠文件级季/集号过滤（push 由 _resolve_push_played 处理）。
+            unlabeled = [candidate for candidate, value in tagged if value is None]
+            selected = unlabeled or [candidate for candidate, _value in tagged]
     if item_limit and item_limit > 0:
         selected = selected[:item_limit]
     if not selected:
@@ -944,6 +979,9 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
     # 6 个候选就能累加十几秒，远超 Stremio 的 addon 请求超时；这里改为有界
     # 并发，保持候选原顺序（gather 保序）以便结果稳定。
     sem = asyncio.Semaphore(max(1, concurrency))
+    # push_agent（网盘解析）在并发解析多个分享时会触发网盘限流、返回空列表，
+    # 故对 push 解析单独串行（普通源的并发不受影响）。
+    push_lock = asyncio.Semaphore(max(1, PUSH_CONCURRENCY))
 
     async def resolve_one(candidate):
         async with sem:
@@ -954,7 +992,8 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
                     candidate["headers"], candidate.get("extend", ""),
                     playable_only=playable_only, episode=episode,
                     season=season,
-                    push_api=push_api, push_extend=push_extend)
+                    push_api=push_api, push_extend=push_extend,
+                    push_lock=push_lock)
             except Exception as exc:
                 log.info("%s / %s 取详情失败：%s", candidate["source"],
                          candidate["title"], exc)
