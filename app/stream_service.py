@@ -11,8 +11,8 @@ from . import config, settings
 from .meta import get_meta_provider
 from .meta.base import VideoMeta
 from .name_parser import parser as name_parser
-from .play_urls.client import (format_label, is_playable_url, is_title_relevant,
-                               parse_duration)
+from .play_urls.client import (collapse_mirrors, format_label, is_playable_url,
+                               is_title_relevant, parse_duration)
 from .play_urls.service import PlayUrlService, sort_links
 
 log = logging.getLogger(__name__)
@@ -31,6 +31,10 @@ async def fetch_meta(source_id: str, vtype: str, db_path: str | None = None,
 # 因此最多等这么多秒就先返回，仍在 10 秒预算内。同一影片的取链任务在后台共享
 # 并继续执行，完成后写入缓存供下次秒回。
 DRPYS_STREAM_DEADLINE = 9.0
+# 取链只检查到凑够这么多条已验证直链就停：可达性检查（尤其 m3u8 逐层验证）
+# 是冷启动耗时的主要来源，按配置的 DRPYS_STREAM_LINKS（可能被设成 50）检查
+# 会让首屏经常卡到超时。单集/单片有几个可播线路足够用户选择。
+DRPYS_STREAM_OK_TARGET = 10
 # key -> (task, progress)；progress 在检查通过时被并发追加，供超时前提前返回
 _drpys_inflight: dict[str, tuple[asyncio.Task, list]] = {}
 
@@ -246,8 +250,14 @@ class StreamService:
         # 截断，否则长季/后面几季的剧集会永远取不到。电影维持原配额。
         series = vtype == "series"
         max_links = max(want * 3, 100) if series else want * 3
+        # 覆盖优先：原先硬编码只取 3 个有效源，电影常因此丢掉能出链的源
+        # （如网飞猫/茶杯狐）。放宽到 DRPYS_LIMIT，且至少 6 个，给排序靠后的
+        # 网盘源（如盘搜[盘]）留出名额，别让它的高画质直链被前面几个在线源挤掉；
+        # 上限 8 防止源太多拖长冷启动。配合镜像归并，结果条数不会失控。
+        source_limit = min(max(6, int(settings.get("DRPYS_LIMIT"))), 8)
+        ok_target = max(1, min(want, DRPYS_STREAM_OK_TARGET))
         params = dict(
-            limit=min(max(1, int(settings.get("DRPYS_LIMIT"))), 3),
+            limit=source_limit,
             max_links=max_links,
             check=do_check,
             check_all=do_check,   # 逐条检查，避免同源抽样把 530 误判为通过
@@ -256,7 +266,7 @@ class StreamService:
             season=season if series else None,
             year=meta.year,
             episode=episode if series else None,
-            ok_limit=want,        # 只检查够用的条数，不为多余结果空等
+            ok_limit=ok_target,   # 只检查够用的条数，不为多余结果空等
         )
         task, progress = self._shared_drpys_task(meta, vtype, season, episode,
                                                  keywords[:2], params)
@@ -268,8 +278,10 @@ class StreamService:
                                             timeout=DRPYS_STREAM_DEADLINE)
         except asyncio.TimeoutError:
             # 超时前拿到的链接是并发完成的先后顺序，先按同样的质量规则排序，
-            # 避免 Stremio 冷启动时把低画质/重复线路排在最前面。
-            partial = sort_links(list(progress), keywords[:2])
+            # 避免 Stremio 冷启动时把低画质/重复线路排在最前面；再归并镜像线路，
+            # 免得「荐片」一次灌进十几条同内容链接刷屏。
+            partial = collapse_mirrors(
+                sort_links(list(progress), keywords[:2]), per_key=1)
             log.info("drpys 取链超过 %.1fs，先返回 %d 条已确认直链并后台继续：%s",
                      DRPYS_STREAM_DEADLINE, len(partial), meta.title)
             if not partial:
@@ -280,7 +292,9 @@ class StreamService:
             return []
         streams: list[dict] = []
         seen_urls: set[str] = set()
-        for link in result.get("links", []):
+        # search_many 会把中英文名两次搜索的结果合并，同一集可能又出现多条镜像
+        # 线路（同源、同集、仅域名不同）。这里在最终成流前再归并一次。
+        for link in collapse_mirrors(list(result.get("links") or []), per_key=1):
             url = str(link.get("url") or "")
             if not is_playable_url(url):
                 continue

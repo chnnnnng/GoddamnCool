@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -36,6 +37,19 @@ def _find_push_agent(sites: list) -> tuple[str, str]:
         if "push_agent" in haystack or "推送" in name:
             return api, dc.normalize_extend(site.get("ext"))
     return "", ""
+
+
+def _is_netdisk_site(site: dict) -> bool:
+    """是否为网盘聚合源（如盘搜）：产出带签名的网盘直链，通常画质最好。
+
+    这类源的搜索响应往往比在线源慢，容易被“谁先返回谁先取链”的顺序挤出名额，
+    因此取链阶段会给它们保留名额，避免白等一场却把最有价值的结果丢掉。
+    """
+    if not isinstance(site, dict):
+        return False
+    text = " ".join(str(site.get(key) or "")
+                    for key in ("name", "key", "api", "ext")).lower()
+    return "盘" in text or "push://" in text
 
 
 def _as_list(value) -> list:
@@ -136,6 +150,9 @@ class PlayUrlService:
             ]
         result["links"] = sort_links(result["links"], [keyword],
                                      result.get("sources"))
+        # 同一影片/集的镜像 CDN 线路（荐片等源常见十几条同内容链接）只留一条：
+        # 排序后可播/高画质的排在最前，保留第一条即可，避免重复流刷屏。
+        result["links"] = dc.collapse_mirrors(result["links"], per_key=1)
         # 多线路/多候选可能返回完全相同的地址，展示前去重（保留排序最靠前的一条）
         seen: set = set()
         unique: list = []
@@ -170,6 +187,56 @@ class PlayUrlService:
                 seen.add(key)
                 sites.append(site)
         return sites, errors
+
+    async def _resolve_inline(self, check_client, collect_tasks: dict,
+                              links: list, success_sources: list, *,
+                              max_links: int, limit: int, check_timeout: float,
+                              ok_limit: int | None, progress: list) -> None:
+        """边收源边检查：每完成一个源就立即并发检查它的链接，通过即写入 progress。
+
+        与「全部源取链完再统一检查」相比，慢源（如盘搜的网盘解析）不再拖住快源
+        已确认可播的结果，冷启动时客户端超时前更可能拿到部分直链；最终仍按
+        /config 源顺序归并，保持服务端排序语义不变。
+        """
+        by_rank: list[tuple[int, str, list]] = []
+        pending = set(collect_tasks)
+        drain_sem = asyncio.Semaphore(4)   # 限制并发检查的源数，避免探测洪峰
+        stop_after = ok_limit if (ok_limit and ok_limit > 0) else 64
+
+        async def drain(task):
+            rank, name = collect_tasks[task]
+            try:
+                source_links = task.result()
+            except Exception as exc:
+                log.info("取链失败（源 %s）：%s", name, exc)
+                return
+            if not source_links:
+                return
+            items = [DirectPlayLink(**link) if isinstance(link, dict) else link
+                     for link in source_links]
+            try:
+                async with drain_sem:
+                    await dc.check_links(check_client, items, check_timeout,
+                                         stop_after_ok=stop_after, concurrency=16,
+                                         on_ok=(lambda item: progress.append(
+                                             item.to_dict()))
+                                         if progress is not None else None)
+            except Exception as exc:   # 单个源检查异常不影响其它源的结果
+                log.info("链接检查失败（源 %s）：%s", name, exc)
+            by_rank.append((rank, name, items))
+
+        drains: list = []
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                drains.append(asyncio.create_task(drain(task)))
+        await asyncio.gather(*drains)
+        for _rank, name, source_links in sorted(by_rank, key=lambda item: item[0]):
+            success_sources.append(name)
+            links.extend(source_links[:max(0, max_links - len(links))])
+            if len(success_sources) >= limit:
+                break
 
     async def search(self, keyword: str, *, sources=None, subs=None,
                      limit: int | None = None, source_item_limit: int | None = None,
@@ -224,11 +291,10 @@ class PlayUrlService:
             sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v16：片名相关性过滤放宽（剧集非首播季的年份不再连坐否决、支持
-        # 「全N集/第N集全」后缀、剥离「动画：」等片头分类前缀）并串行化 push
-        # 解析，避免网盘限流导致好候选解析失败；v15 及以前的缓存可能漏掉有效
-        # 分享链接，作废重取。
-        cache_key = (f"drpys:v16:{normalized_keyword}"
+        # v17：镜像归并（同一影片/集的多条同内容 CDN 线路只留一条）+ 修掉把
+        # vod_remarks 的「第N集/全N集」当清晰度展示的问题，并放宽 Stremio 侧
+        # 有效源数量（覆盖优先）。旧缓存可能包含大量重复镜像线路，作废重取。
+        cache_key = (f"drpys:v17:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
                      f"|p{int(playable_only)}|s{season if season is not None else ''}"
@@ -248,6 +314,7 @@ class PlayUrlService:
         admin_user = str(settings.get("DRPYS_ADMIN_USER") or "")
         admin_pass = str(settings.get("DRPYS_ADMIN_PASS") or "")
         admin_auth = (admin_user, admin_pass) if admin_user else None
+        checked_inline = False
         try:
             if not host or not pwd:
                 result["errors"].append("drpys 未配置（需要 DRPYS_BASE_URL 与 DRPYS_API_PWD）")
@@ -287,10 +354,20 @@ class PlayUrlService:
                         site_tasks = [asyncio.create_task(search_site(rank, site))
                                       for rank, site in enumerate(sites)]
                         collect_tasks: dict[asyncio.Task, tuple[int, str]] = {}
+                        # 网盘源（盘搜）搜索响应慢，在完成顺序里常被挤出取链名额；
+                        # 记录它们，保证至少被消费到，不白等又不丢结果。
+                        netdisk_ranks = {rank for rank, site in enumerate(sites)
+                                         if _is_netdisk_site(site)}
+                        collect_cap = min(8, max(limit + 2, limit * 2))
+                        # Stremio 兜底路径开启「边收源边检查」：progress 非空且逐条
+                        # 检查时，慢源不再拖到客户端超时还拿不到任何直链。
+                        inline_check = bool(check and check_all
+                                            and progress is not None)
                         try:
                             for finished in asyncio.as_completed(site_tasks):
                                 rank, name, api, extend, items, error, resp_headers = \
                                     await finished
+                                netdisk_ranks.discard(rank)
                                 if error:
                                     result["errors"].append(f"{name} 搜索失败：{error}")
                                 if items:
@@ -299,36 +376,49 @@ class PlayUrlService:
                                     result["had_items"] = True
                                 candidates = dc.build_source_candidates(
                                     items, keyword, name, api, extend, resp_headers)
-                                if not candidates:
-                                    continue
-                                index = len(collect_tasks)
-                                cap = caps[min(index, len(caps) - 1)]
-                                task = asyncio.create_task(dc.collect_source_links(
-                                    client, candidates, timeout, cap,
-                                    item_limit=source_item_limit,
-                                    playable_only=playable_only, season=season,
-                                    keyword=keyword, year=year, episode=episode,
-                                    concurrency=4,
-                                    push_api=push_api, push_extend=push_extend))
-                                collect_tasks[task] = (rank, name)
+                                if candidates:
+                                    index = len(collect_tasks)
+                                    cap = caps[min(index, len(caps) - 1)]
+                                    task = asyncio.create_task(dc.collect_source_links(
+                                        client, candidates, timeout, cap,
+                                        item_limit=source_item_limit,
+                                        playable_only=playable_only, season=season,
+                                        keyword=keyword, year=year, episode=episode,
+                                        concurrency=4,
+                                        push_api=push_api, push_extend=push_extend))
+                                    collect_tasks[task] = (rank, name)
                                 # 适当多试几个源以覆盖“前几个源都是磁力/解析链”的情况，
-                                # 但不再像原来那样为凑满 limit 个成功源而等遍全部慢源。
-                                if len(collect_tasks) >= min(8, max(limit + 2, limit * 2)):
+                                # 但不再像原来那样为凑满 limit 个成功源而等遍全部慢源；
+                                # 网盘源尚未消费时多等一会，确保它们拿到名额。
+                                if (len(collect_tasks) >= collect_cap
+                                        and not netdisk_ranks):
                                     break
-                            # 并发取链，但按 /config 顺序合并，保证服务端排序语义；
-                            # 取满 limit 个有效源后停止。
-                            resolved = await asyncio.gather(*collect_tasks)
-                            merged: list[tuple[int, str, list]] = sorted(
-                                ((collect_tasks[task][0], collect_tasks[task][1], links_)
-                                 for task, links_ in zip(collect_tasks, resolved)),
-                                key=lambda item: item[0])
-                            for _rank, name, source_links in merged:
-                                if not source_links:
-                                    continue
-                                success_sources.append(name)
-                                links.extend(source_links[:max(0, max_links - len(links))])
-                                if len(success_sources) >= limit:
-                                    break
+                            if inline_check:
+                                checked_inline = True
+                                async with contextlib.AsyncExitStack() as stack:
+                                    check_client = await stack.enter_async_context(
+                                        self._new_client(timeout=check_timeout,
+                                                         follow_redirects=False))
+                                    await self._resolve_inline(
+                                        check_client, collect_tasks, links,
+                                        success_sources, max_links=max_links,
+                                        limit=limit, check_timeout=check_timeout,
+                                        ok_limit=ok_limit, progress=progress)
+                            else:
+                                # 并发取链，但按 /config 顺序合并，保证服务端排序语义；
+                                # 取满 limit 个有效源后停止。
+                                resolved = await asyncio.gather(*collect_tasks)
+                                merged: list[tuple[int, str, list]] = sorted(
+                                    ((collect_tasks[task][0], collect_tasks[task][1], links_)
+                                     for task, links_ in zip(collect_tasks, resolved)),
+                                    key=lambda item: item[0])
+                                for _rank, name, source_links in merged:
+                                    if not source_links:
+                                        continue
+                                    success_sources.append(name)
+                                    links.extend(source_links[:max(0, max_links - len(links))])
+                                    if len(success_sources) >= limit:
+                                        break
                         finally:
                             for task in site_tasks:
                                 if not task.done():
@@ -349,7 +439,7 @@ class PlayUrlService:
                             except Exception as exc:
                                 log.info("drpys 源可用度上报失败（不影响取链）：%s", exc)
 
-                if check and result["links"]:
+                if check and result["links"] and not checked_inline:
                     async with self._new_client(timeout=check_timeout,
                                                 follow_redirects=False) as check_client:
                         check_items = [DirectPlayLink(**link)
@@ -425,14 +515,14 @@ class PlayUrlService:
         merged = {"keyword": unique[0] if unique else "",
                   "links": [], "sources": [], "errors": [], "checked_sources": 0}
         seen_urls: set = set()
-        # 中/英文名等关键词彼此独立，串行会在第一个词没凑够时再跑一遍完整
-        # 取链流程（又是十几秒）。并发执行，总耗时≈最慢的那个词。
-        parts = await asyncio.gather(*(
-            self.search(kw, max_links=max_links, limit=limit,
-                        ok_limit=ok_limit, **kwargs)
-            for kw in unique[:3]
-        ))
-        for part in parts:
+        # 够用就好：中/英文名对中文源基本只有中文名命中，英文名往往一条都搜
+        # 不到却仍要花 2~3s（且与中文名并发时还要和它抢 drpyS 的上游配额，
+        # 反而把整轮拖慢到二十秒）。改成串行并在已有足够可播链接时提前收工：
+        # 中文名先跑，够数就不再做无谓的英文名兜底，省时也省带宽。
+        target = max(1, min(int(ok_limit) if ok_limit else 1, 3))
+        for kw in unique[:3]:
+            part = await self.search(kw, max_links=max_links, limit=limit,
+                                     ok_limit=ok_limit, **kwargs)
             for link in part["links"]:
                 if link.get("url") in seen_urls:
                     continue
@@ -445,6 +535,8 @@ class PlayUrlService:
                 if error not in merged["errors"]:
                     merged["errors"].append(error)
             merged["checked_sources"] += part.get("checked_sources", 0)
+            if len(merged["links"]) >= target:
+                break
         merged["links"] = sort_links(
             merged["links"], unique, merged["sources"])[:max_links]
         return merged

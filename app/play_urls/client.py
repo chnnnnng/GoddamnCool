@@ -229,6 +229,89 @@ def is_extra_feature(title) -> bool:
     return bool(_EXTRA_FEATURE_RE.search(str(title or "")))
 
 
+def _link_field(link, name: str, default=""):
+    """同时读取 dict 与 DirectPlayLink 对象字段（取链流程两处都会归并链接）。"""
+    if isinstance(link, dict):
+        value = link.get(name)
+    else:
+        value = getattr(link, name, None)
+    return default if value is None else value
+
+
+def _normalized_label(text) -> str:
+    """归一化片名/分集名用于镜像归并：统一标点、中文数字并去掉集号前导零。
+
+    「第01集」「第1集」「01」这类只是写法不同，归并后视为同一集；末尾的
+    「修正/修复(版)」是同一集的重发标记，也一并去掉，避免同一集被拆成两条。
+    """
+    value = normalize_title(text)
+    value = re.sub(r"(?<=第)0+(\d)", r"\1", value)
+    return re.sub(r"(?:修正|修复)版?$", "", value)
+
+
+def mirror_key(link) -> tuple:
+    """同一影片/集在不同镜像 CDN 上的重复链接归并键。
+
+    在线源（如「荐片」）常为同一集返回十几条内容完全相同、只有域名不同的
+    线路，其 play_from 多为「极速蓝光/高速蓝光/高清线路1/LZ线路」这类营销名，
+    并非真实画质；若按 play_from 各留一条，同源同集仍会残留 3~4 条。因此按
+    「同一源 + 同一片名 + 同一分集/版本名 + 粗画质档」归并：分集名保留（电影
+    的版本名如「HD中字/HD国语」也保留，不同配音/字幕版本各自成键），画质档
+    只有 4K/UHD 单独分档，其余（1080p/720p/未知）合成一档，这样既消掉纯镜像
+    CDN 刷屏，又不会把真 4K 与同集 1080p 合并。
+    """
+    title = _normalized_label(_link_field(link, "title"))
+    play_title = _normalized_label(_link_field(link, "play_title"))
+    play_from = str(_link_field(link, "play_from"))
+    band = "4k" if quality_score(play_from, title, play_title) >= 5 else "hd"
+    source = str(_link_field(link, "source"))
+    if not source:
+        # 没有来源信息时无法判断两条链接是否只是镜像域名不同，用完整地址兜底，
+        # 避免把同一来源下两条真正不同的视频误并成一条。
+        return (source, title, play_title, band, str(_link_field(link, "url")))
+    return (source, title, play_title, band)
+
+
+def _link_host(link) -> str:
+    """取链接主机名，用于镜像归并时优先保留不同 CDN。"""
+    url = str(_link_field(link, "url"))
+    try:
+        return urlsplit(url).hostname or url
+    except Exception:
+        return url
+
+
+def collapse_mirrors(links: list, per_key: int = 1,
+                     distinct_host: bool = False) -> list:
+    """把同一影片/集的镜像线路归并成每个归并键最多 per_key 条。
+
+    调用方通常已按播放顺序（可播/高画质优先）排好序，这里保留靠前的若干条。
+    per_key<=0 表示不归并。
+
+    distinct_host=True 时，同一归并键下优先保留不同 CDN 主机：取链阶段用它
+    留几条做可达性检查，避免「荐片」把同一键的前几条都指向同一个失效域名，
+    而把真正能播的其它 CDN 线路挡在外面。
+    """
+    if per_key <= 0:
+        return list(links)
+    counts: dict = {}
+    hosts: dict = {}
+    kept: list = []
+    for link in links:
+        key = mirror_key(link)
+        if counts.get(key, 0) >= per_key:
+            continue
+        host = _link_host(link) if distinct_host else ""
+        if distinct_host:
+            seen = hosts.setdefault(key, set())
+            if host in seen:
+                continue
+            seen.add(host)
+        counts[key] = counts.get(key, 0) + 1
+        kept.append(link)
+    return kept
+
+
 def format_score(url: str, label: str = "") -> int:
     """播放格式优先级：HLS > 常见视频容器 > DASH/未知。"""
     path = str(url or "").lower().split("?", 1)[0]
@@ -564,6 +647,13 @@ def parse_duration(text) -> float:
         return 0
 
 
+# vod_remarks 里常见的非画质内容：上映日期、更新到第 N 集、全 N 集等。
+_NON_QUALITY_REMARK_RE = re.compile(
+    r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|"
+    r"第\s*\d+\s*集|全\s*(?:\d+|[一二两三四五六七八九十]+)\s*集|"
+    r"更新至\s*\d*|连载至\s*\d*|共\s*\d+\s*集|集全|已完结)")
+
+
 def extract_api_meta(*sources) -> dict:
     """从 drpys 详情 vod / 播放响应中提取元数据；只收短标量，避免整段简介污染展示。"""
     result: dict = {}
@@ -581,8 +671,8 @@ def extract_api_meta(*sources) -> dict:
                 continue
             if label == "duration":
                 text = text if any(c in text for c in ":时分") else format_duration(text)
-            if label == "quality" and re.search(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", text):
-                continue  # 上游常把上映日期塞进 vod_remarks，不是清晰度
+            if label == "quality" and _NON_QUALITY_REMARK_RE.search(text):
+                continue  # 上游常把上映日期/更新集数塞进 vod_remarks，不是清晰度
             result[label] = text
     return result
 
@@ -1012,7 +1102,10 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
     if episode is not None:
         links = [item for item in links
                  if name_parser.parse(str(item.play_title or "")).episode == episode]
-    return links[:cap]
+    # 同一集的多个镜像线路只留少量、且要求主机不同：既避免「荐片」这类源
+    # 一次返回十几条同内容线路把可达性检查带宽吃满，又不会因为前几条恰好都
+    # 指向同一个失效域名而把能播的其它 CDN 线路挡在外面（展示阶段再归并到 1 条）。
+    return collapse_mirrors(links, per_key=3, distinct_host=True)[:cap]
 
 
 # ---------- 可达性检查 ----------

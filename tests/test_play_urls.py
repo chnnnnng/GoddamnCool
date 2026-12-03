@@ -64,6 +64,70 @@ def test_extract_api_meta_ignores_release_date_as_quality():
     assert meta == {"year": "1968", "area": "美国 / 英国", "quality": "枪版"}
 
 
+def test_extract_api_meta_ignores_update_progress_as_quality():
+    """vod_remarks 里的「全9集/更新至/已完结」是更新进度，不能当清晰度展示。"""
+    assert dc.extract_api_meta({"vod_remarks": "全9集"}) == {}
+    assert dc.extract_api_meta({"vod_remarks": "更新至12集"}) == {}
+    assert dc.extract_api_meta({"vod_remarks": "已完结"}) == {}
+    assert dc.extract_api_meta({"vod_remarks": "4KHDR&杜比视界"}) == {
+        "quality": "4KHDR&杜比视界"}
+
+
+def test_mirror_key_collapses_cdn_mirrors_of_same_episode():
+    """同一源同一集的多条镜像 CDN 线路（仅域名/线路名不同）应归并成一条。"""
+    def link(url, play_from, play_title="第01集"):
+        return {"source": "荐片", "title": "怪奇物语 第一季",
+                "play_title": play_title, "play_from": play_from, "url": url}
+
+    mirrors = [link("https://cdn1.test/a.m3u8", "极速蓝光"),
+               link("https://cdn2.test/b.m3u8", "高清线路1"),
+               link("https://cdn3.test/c.m3u8", "LZ线路")]
+    assert len(dc.collapse_mirrors(mirrors, per_key=1)) == 1
+    # 「第01集修正」是同一集的重发写法，要和「第1集」归并
+    fixed = link("https://cdn4.test/d.m3u8", "蓝光线路", "第01集修正")
+    plain = link("https://cdn5.test/e.m3u8", "蓝光线路", "第1集")
+    assert dc.mirror_key(fixed) == dc.mirror_key(plain)
+    assert len(dc.collapse_mirrors([fixed, plain], per_key=1)) == 1
+
+
+def test_mirror_key_keeps_distinct_episodes_and_4k_band():
+    def link(url, play_title, play_from="线路1"):
+        return {"source": "荐片", "title": "怪奇物语 第一季",
+                "play_title": play_title, "play_from": play_from, "url": url}
+
+    assert dc.mirror_key(link("https://c.test/1.m3u8", "第1集")) != \
+        dc.mirror_key(link("https://c.test/2.m3u8", "第2集"))
+    # 同源同集，但一个是真 4K、一个是高清/未知，必须各自成键，不能互相顶掉
+    hd = link("https://c.test/hd.m3u8", "第1集", "高清线路")
+    uhd = link("https://c.test/4k.m3u8", "第1集", "2160P 4K HDR")
+    assert dc.mirror_key(hd) != dc.mirror_key(uhd)
+    assert len(dc.collapse_mirrors([hd, uhd], per_key=1)) == 2
+
+
+def test_collapse_mirrors_prefers_distinct_hosts():
+    """取链阶段按主机去重：前几条都落在同一失效域名时，仍能保住其它能播的 CDN。"""
+    def link(url):
+        return {"source": "荐片", "title": "怪奇物语 第一季",
+                "play_title": "第1集", "play_from": "线路", "url": url}
+
+    links = [link("https://cdn1.test/a.m3u8"), link("https://cdn1.test/b.m3u8"),
+             link("https://cdn2.test/c.m3u8"), link("https://cdn3.test/d.m3u8")]
+    assert [x["url"] for x in dc.collapse_mirrors(links, per_key=2,
+                                                  distinct_host=True)] == [
+        "https://cdn1.test/a.m3u8", "https://cdn2.test/c.m3u8"]
+    # 不开 distinct_host 就按顺序取满 per_key 条
+    assert [x["url"] for x in dc.collapse_mirrors(links, per_key=2)] == [
+        "https://cdn1.test/a.m3u8", "https://cdn1.test/b.m3u8"]
+
+
+def test_is_netdisk_site_detects_pan_sources():
+    """盘搜/推送代理这类网盘源要在取链名额里单独保底，普通在线源不算。"""
+    from app.play_urls.service import _is_netdisk_site
+    assert _is_netdisk_site({"name": "盘搜[盘](DS)", "api": "http://x/api"})
+    assert _is_netdisk_site({"name": "push_agent(DS)", "api": "push://push_agent"})
+    assert not _is_netdisk_site({"name": "网飞猫[优](DS)", "api": "http://x/api"})
+
+
 def test_parse_play_items_and_direct_filter():
     vod = {"vod_play_from": "线路1$$$线路2",
            "vod_play_url": "第1集$p1#第2集$p2$$$完整版$p3"}
@@ -237,6 +301,40 @@ async def test_service_search_source_filter_and_not_configured(service_env):
     off = await svc.search("庆余年", limit=1, max_links=1)
     assert off["links"] == []
     assert "未配置" in off["errors"][0]
+
+
+@pytest.mark.asyncio
+async def test_search_many_skips_english_fallback_when_chinese_enough(service_env):
+    """中文名已产出足够可播链接时，不再跑命中率为零的英文名兜底（省时省带宽）。"""
+    searched: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        params = dict(request.url.params)
+        if path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "源A", "api": "http://drpys.test/api/a",
+                 "searchable": True}]})
+        if params.get("ac") == "detail":
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "庆余年", "vod_play_from": "线路1",
+                "vod_play_url": "第1集$p1#第2集$p2"}]})
+        if "play" in params:
+            return httpx.Response(200, json={
+                "url": f"https://media.test/{params['play']}.mp4", "parse": 0})
+        searched.append(params.get("wd", ""))
+        return httpx.Response(200, json={
+            "list": [{"vod_id": "v1", "vod_name": "庆余年"}]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search_many(["庆余年", "Joy of Life"], limit=1,
+                                   max_links=4, check=False, ok_limit=1,
+                                   season=1, episode=1, use_cache=False)
+    assert result["links"]
+    assert "Joy of Life" not in searched
 
 
 @pytest.mark.asyncio
