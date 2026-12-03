@@ -26,9 +26,11 @@ async def fetch_meta(source_id: str, vtype: str, db_path: str | None = None,
 
 
 # Stremio/Nuvio 的 addon 请求默认约 10 秒超时，超时即显示“未找到流媒体”。
-# drpys 取链在冷启动时可能超过该值，因此最多只等这么多秒就先返回；
-# 同一影片的取链任务在后台共享并继续执行，完成后写入缓存供下次秒回。
-DRPYS_STREAM_DEADLINE = 7.0
+# drpys 取链冷启动时（pansou 聚合搜索 + push_agent 解析分享 + 可达性校验）实测
+# 约 7~8.5 秒，旧值 7 秒会把整批成熟结果卡在窗口外、首发请求永远返回 0 条；
+# 因此最多等这么多秒就先返回，仍在 10 秒预算内。同一影片的取链任务在后台共享
+# 并继续执行，完成后写入缓存供下次秒回。
+DRPYS_STREAM_DEADLINE = 9.0
 # key -> (task, progress)；progress 在检查通过时被并发追加，供超时前提前返回
 _drpys_inflight: dict[str, tuple[asyncio.Task, list]] = {}
 

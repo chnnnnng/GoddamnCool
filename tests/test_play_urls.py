@@ -1645,6 +1645,35 @@ async def test_empty_result_cached_with_short_ttl(service_env, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_transient_empty_result_cached_only_briefly(service_env, monkeypatch):
+    """源返回了条目却没能产出直链（上游结果波动/同名衍生剧）时，空结果只短缓存，
+    避免一次坏结果把该影片锁死十几分钟（pansou 同一关键词的结果会随渠道波动）。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_CACHE_TTL": 3600}))
+    saved: list = []
+    monkeypatch.setattr(db, "set_cache",
+                        lambda path, key, value, ttl: saved.append((key, ttl, value)))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [{
+                "name": "源A", "api": "http://drpys.test/api/a",
+                "searchable": True}]})
+        # 有条目，但片名与关键词不符 → 全被过滤，产出 0 条直链
+        return httpx.Response(200, json={"list": [
+            {"vod_id": "v1", "vod_name": "毫不相干的另一部剧"}]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("不存在的片", use_cache=True)
+    assert result["links"] == []
+    assert saved and saved[0][2]["links"] == []
+    assert saved[0][1] == 120
+
+
+@pytest.mark.asyncio
 async def test_stremio_payload_avoids_serde_duplicate_fields(service_env, monkeypatch):
     """Stremio core 用 serde 反序列化：Stream.description alias=title、
     Video.title alias=name。同一对象同时返回两字段会 duplicate field，

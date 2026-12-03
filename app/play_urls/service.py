@@ -292,6 +292,10 @@ class PlayUrlService:
                                     await finished
                                 if error:
                                     result["errors"].append(f"{name} 搜索失败：{error}")
+                                if items:
+                                    # 源确实返回了条目（哪怕全被片名过滤掉），用于
+                                    # 区分“真没搜到”和“搜到但没产出直链”的瞬时结果。
+                                    result["had_items"] = True
                                 candidates = dc.build_source_candidates(
                                     items, keyword, name, api, extend, resp_headers)
                                 if not candidates:
@@ -393,7 +397,13 @@ class PlayUrlService:
                 broken = any(error.startswith(("drpys 取链失败", "drpys 未配置"))
                              for error in result["errors"])
                 if not broken:
-                    db.set_cache(self.db_path, cache_key, result, min(ttl, 900))
+                    # 源明明返回了条目却没能产出直链，多半是上游结果排序波动
+                    # （如同一关键词两次搜索的结果集不同、混入同名衍生剧被片名
+                    # 过滤）或瞬时校验失败；这种空结果只短缓存，尽快重查以免
+                    # 把一次坏结果锁死十几分钟。完全没返回条目（如英文名在中文
+                    # 标题里命不中）才长缓存，省去每次都重跑的完整取链。
+                    empty_ttl = min(ttl, 120 if result.get("had_items") else 900)
+                    db.set_cache(self.db_path, cache_key, result, empty_ttl)
         return self._finalize(result, only_ok, keyword)
 
     async def search_many(self, keywords: list, **kwargs) -> dict:
