@@ -94,6 +94,44 @@ def test_pick_direct_url_from_netdisk_play_response():
         {"url": ["猫", "https://drpys.test/mediaProxy?url=x"]}) is None
 
 
+def test_pick_direct_url_skips_local_proxy_for_baidu():
+    """百度播放响应含 CDN 直链 + mediaGo 本机代理线（127.0.0.1），只能取直链。"""
+    played = {"parse": 0, "url": [
+        "原画",
+        "https://d.pcs.baidu.com/file/abc?fid=1#isVideo=true##fastPlayMode##threads=10#",
+        "原代本",
+        "http://127.0.0.1:7777/?thread=10&form=urlcode&randUa=1"
+        "&url=https%3A%2F%2Fd.pcs.baidu.com%2Ffile%2Fabc",
+    ], "header": {"User-Agent": "netdisk;P2SP;2.2.91.136;android-android;"}}
+    assert dc.pick_direct_url(played) == \
+        ("原画", "https://d.pcs.baidu.com/file/abc?fid=1")
+    # 只有本机代理线时没有可返回的直链
+    assert dc.pick_direct_url(
+        {"url": ["原代本", "http://127.0.0.1:7777/?url=x"]}) is None
+    # raw 兜底也不能把本机代理线当成地址返回
+    assert dc.raw_played_url(
+        {"url": ["原代本", "http://127.0.0.1:7777/?url=x"]}) == ""
+    assert dc.raw_played_url({"url": "http://127.0.0.1:7777/?url=x"}) == ""
+    assert dc._is_local_playback_url("http://localhost:7777/?url=x")
+    assert dc._is_local_playback_url("http://[::1]:7777/")
+    assert not dc._is_local_playback_url("https://d.pcs.baidu.com/file/abc")
+
+
+def test_is_netdisk_link_recognizes_baidu_without_cookie():
+    """百度直链没有 Cookie，只有 netdisk UA / pcs 主机，也要判定为网盘短缓存。"""
+    assert dc.is_netdisk_link(
+        {"url": "https://d.pcs.baidu.com/file/abc?fid=1",
+         "headers": {"User-Agent": "netdisk;P2SP;2.2.91.136;android-android;"}})
+    assert dc.is_netdisk_link(
+        {"url": "https://appall01.baidupcs.com/file/abc", "headers": {}})
+    assert dc.is_netdisk_link(
+        {"url": "https://cdn.test/a.mp4", "headers": {"Cookie": "c=1"}})
+    assert not dc.is_netdisk_link(
+        {"url": "https://cdn.test/a.mp4",
+         "headers": {"User-Agent": "Mozilla/5.0"}})
+    assert not dc.is_netdisk_link({"url": "https://cdn.test/a.mp4"})
+
+
 def test_push_share_url_and_raw_fallback():
     assert dc.push_share_url({"url": "push://https://pan.quark.cn/s/abc"}) == \
         "https://pan.quark.cn/s/abc"

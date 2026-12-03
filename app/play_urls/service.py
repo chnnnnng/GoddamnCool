@@ -224,9 +224,10 @@ class PlayUrlService:
             sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v14：网盘源（quark 等）在播放阶段用 Cookie 换带签名的 CDN 直链，
-        # 并解析 push:// 分享链接；v13 会把这类可播放链接当作非 http 丢弃。
-        cache_key = (f"drpys:v14:{normalized_keyword}"
+        # v15：播放响应里的本机代理线（百度源的 127.0.0.1:7777）会被剔除，
+        # 只保留 CDN 直链（夸克带 Cookie、百度带 netdisk UA）；v14 可能把百度
+        # 的本机代理线当成直链返回。
+        cache_key = (f"drpys:v15:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
                      f"|p{int(playable_only)}|s{season if season is not None else ''}"
@@ -379,10 +380,10 @@ class PlayUrlService:
                   "links": len(result["links"])})
         if use_cache and ttl > 0:
             if result["links"]:
-                # 网盘直链是带签名的临时地址，缩短缓存避免返回过期链接。
-                has_pan = any(
-                    str((link.get("headers") or {}).get("Cookie") or "").strip()
-                    for link in result["links"])
+                # 网盘直链是带签名的临时地址（夸克约 1 天，百度 expires=8h），
+                # 缩短缓存避免返回过期链接。百度线路没有 Cookie，只看 Cookie 会
+                # 漏判，所以用 is_netdisk_link 按 CDN 主机/netdisk UA 一起识别。
+                has_pan = any(dc.is_netdisk_link(link) for link in result["links"])
                 db.set_cache(self.db_path, cache_key, result,
                              min(ttl, _PAN_CACHE_TTL) if has_pan else ttl)
             else:

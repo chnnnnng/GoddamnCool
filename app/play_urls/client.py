@@ -251,6 +251,50 @@ _MEDIA_PROXY_MARK = "/mediaproxy"
 _PUSH_PREFIX = "push://"
 _DIRECT_LINE_RE = re.compile(r"(?:无限|原画|4k|uhd|蓝光)", re.IGNORECASE)
 
+# 百度等网盘源除 CDN 直链外还会附一条「本机代理」线路（mediaGo 的
+# http://127.0.0.1:7777/），只在跑代理的客户端本机有效，服务器/其它客户端都用不了，
+# 必须当代理线路一样剔除。
+_LOCAL_PLAYBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+
+# 网盘 CDN 直链主机标记：这些是带签名的临时直链（夸克约 1 天、百度 expires=8h），
+# 命中时缓存要按短 TTL 处理，否则签名过期后会给客户端返回死链。
+_NETDISK_CDN_MARKS = (
+    "drive.quark.cn", "pcs.baidu.com", "baidupcs.com",
+    "aliyundrive.com", "alipan.com", "123pan.com", "123684.com",
+)
+
+
+def _is_local_playback_url(url: str) -> bool:
+    """是否为指向本机的播放代理地址（如 mediaGo 的 127.0.0.1:7777）。"""
+    try:
+        host = (urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOCAL_PLAYBACK_HOSTS
+
+
+def is_netdisk_link(link: dict) -> bool:
+    """直链是否来自网盘（带签名、有时效），用于缩短缓存 TTL。
+
+    夸克线路带 ``header.Cookie``；百度线路没有 Cookie，只有 ``netdisk`` UA 且主机为
+    百度 pcs。两者都不应长期缓存，避免签名过期后返回死链。
+    """
+    if not isinstance(link, dict):
+        return False
+    url = str(link.get("url") or "").lower()
+    if any(mark in url for mark in _NETDISK_CDN_MARKS):
+        return True
+    headers = link.get("headers") or {}
+    if not isinstance(headers, dict):
+        return False
+    for key, value in headers.items():
+        name = str(key).lower()
+        if name == "cookie" and str(value).strip():
+            return True
+        if name == "user-agent" and str(value).lower().startswith("netdisk"):
+            return True
+    return False
+
 # push_agent 在服务端拉取网盘文件列表、换取带签名的 CDN 直链常需 7s 以上，
 # 远慢于普通搜索请求；若沿用 DRPYS_TIMEOUT（用户常设 5s）会整批超时失败。
 # 给 push 解析单独放宽即可：取链在 Stremio 超时后仍在后台继续，慢一点没关系。
@@ -299,16 +343,18 @@ def iter_played_urls(value) -> list:
 
 
 def pick_direct_url(played: dict) -> tuple | None:
-    """从播放响应里挑一条不经 /mediaProxy 中转的可播放直链。
+    """从播放响应里挑一条不经服务器中转的可播放直链。
 
-    返回 (线路名, 地址)；没有可用直链时返回 None。
+    排除两类「中转」线路：drpys 的 ``/mediaProxy`` 代理，以及客户端本机代理
+    （百度源的 ``127.0.0.1:7777``）。返回 (线路名, 地址)；没有可用直链时返回 None。
     """
     if not isinstance(played, dict):
         return None
     candidates: list = []
     for label, raw in iter_played_urls(played.get("url")):
         url = strip_url_fragment(raw)
-        if not is_playable_url(url) or _MEDIA_PROXY_MARK in url.lower():
+        if not is_playable_url(url) or _MEDIA_PROXY_MARK in url.lower() \
+                or _is_local_playback_url(url):
             continue
         candidates.append((label, url))
     if not candidates:
@@ -336,15 +382,19 @@ def push_share_url(played: dict) -> str:
 def raw_played_url(played: dict) -> str:
     """播放响应的原始地址（不做可播性过滤）。
 
-    非 Stremio 的 API 调用仍保留 magnet: 等地址，交给 playable_only 再过滤。
+    非 Stremio 的 API 调用仍保留 magnet: 等地址，交给 playable_only 再过滤；
+    但本机代理线（如百度源的 127.0.0.1:7777）在本机以外都用不了，直接跳过。
     """
     if not isinstance(played, dict):
         return ""
     value = played.get("url")
     if isinstance(value, str):
-        return value.strip()
+        text = value.strip()
+        return "" if _is_local_playback_url(text) else text
     for _label, raw in iter_played_urls(value):
-        return raw.strip()
+        text = raw.strip()
+        if text and not _is_local_playback_url(text):
+            return text
     return ""
 
 
