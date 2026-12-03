@@ -243,6 +243,9 @@ class MessyNameParser:
     # ---- 季集提取 ----
 
     def _extract_se(self, info: ParsedInfo, stem: str) -> None:
+        # 下划线同样充当分隔符（如 Saul_S01E01），但 \b 在 "_" 旁不成立，
+        # 会让 SxxEyy 匹配失败；统一替换成 "."（等长，按位置取集标题不受影响）。
+        stem = stem.replace("_", ".")
         if m := _SEEP_RE.search(stem):  # S01E01 / S01.E01 / S01E01-E03
             info.season, info.episode = int(m.group(1)), int(m.group(2))
             if m.group(3):

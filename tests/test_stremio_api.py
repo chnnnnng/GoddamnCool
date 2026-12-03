@@ -183,6 +183,21 @@ def test_stream_series_wrong_episode_filtered(monkeypatch):
     assert "未找到" in unquote(r.headers["X-Addon-Status"])
 
 
+def test_stream_series_file_season_over_share_title(monkeypatch):
+    """网盘分享标题季号不可靠时以实际文件标题为准：pansou 的「风骚律师 第一季」
+    实际是 S01-S06 合集，第 6 季文件不应因分享标题写着“第一季”而被丢弃。"""
+    links = [{"source": "盘搜[盘](DS)", "title": "风骚律师 第一季",
+              "play_title": "Better_Call_Saul_S06E02.mp4",
+              "url": "https://media.test/s6e2.mp4", "headers": {}, "check": None}]
+    _, user = patch_service(monkeypatch, links,
+                            {"imdb_id": "tt3032476", "name": "风骚律师",
+                             "name_zh": "风骚律师", "type": "series",
+                             "releaseInfo": "2015"})
+    r = client.get(f"/s/{user['stream_token']}/stream/series/tt3032476:6:2.json")
+    assert r.status_code == 200
+    assert [s["url"] for s in r.json()["streams"]] == ["https://media.test/s6e2.mp4"]
+
+
 def test_stream_wrong_title_filtered(monkeypatch):
     links = [{"source": "源A", "title": "Unrelated.Show.2020",
               "url": "https://media.test/x.mp4", "headers": {}, "check": None}]

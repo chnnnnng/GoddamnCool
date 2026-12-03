@@ -197,16 +197,21 @@ class StreamService:
     @staticmethod
     def _drpys_episode_match(link: dict, season: int | None,
                              episode: int | None) -> bool:
-        """剧集严格过滤：拿不到集号或集号冲突时不返回，避免播错集。"""
-        names = [str(link.get("play_title") or ""), str(link.get("title") or "")]
-        infos = [name_parser.parse(name) for name in names if name]
+        """剧集严格过滤：拿不到集号或集号冲突时不返回，避免播错集。
+
+        play_title 是实际文件/播放项标题（网盘源经 push_agent 解析后即文件名），
+        季集号最可靠；title 是分享/合集标题（如「风骚律师 第一季」实际可能含全季），
+        仅作兜底。因此季/集号优先取 play_title 的解析结果，缺失时才回退到 title。
+        """
+        play = name_parser.parse(str(link.get("play_title") or ""))
+        show = name_parser.parse(str(link.get("title") or ""))
         if episode is not None:
-            episodes = [info.episode for info in infos if info.episode is not None]
-            if not episodes or any(value != episode for value in episodes):
+            actual = play.episode if play.episode is not None else show.episode
+            if actual is None or actual != episode:
                 return False
         if season is not None:
-            seasons = [info.season for info in infos if info.season is not None]
-            if seasons and any(value != season for value in seasons):
+            actual = play.season if play.season is not None else show.season
+            if actual is not None and actual != season:
                 return False
         return True
 

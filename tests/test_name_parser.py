@@ -56,6 +56,17 @@ def test_se01_dot_01_variant():
     assert i.codec == "H.265" and i.resolution == "1080p"
 
 
+def test_underscore_separated_sxxexx():
+    # 网盘分享（push_agent）常把空格/点替换成下划线：SxxEyy 仍须能解析
+    i = P.parse("Better_Call_Saul_S01E01.mp4")
+    assert i.title.replace(".", " ") == "Better Call Saul"
+    assert i.season == 1 and i.episode == 1
+
+    j = P.parse("Show_Name_S02E10_1080p_WEB-DL_x265.mkv")
+    assert j.season == 2 and j.episode == 10
+    assert j.resolution == "1080p" and j.source == "WEB-DL"
+
+
 def test_e_only_variant():
     i = P.parse("后宫·甄嬛传.Empresses.in.the.Palace.2011.E12.WEB-DL.4k.H265.10bit.AAC-AIU.mp4")
     assert i.title == "后宫·甄嬛传"

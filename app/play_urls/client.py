@@ -930,6 +930,12 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
                  and is_season_pack(str(candidate.get("title") or ""),
                                     keyword, year)]
         selected = matched or packs
+        if not selected:
+            # 搜索结果标题里的季号并不可靠：如 pansou 的「风骚律师 第一季」实际
+            # 是 S01-S06 全季合集。没有明确目标季、也没有合集标题时，退而抓取
+            # 全部片名相关条目，最终靠文件级季/集号过滤（push 由
+            # _resolve_push_played 处理，普通源由下方 season 过滤兜底）。
+            selected = [candidate for candidate, _value in tagged]
     if item_limit and item_limit > 0:
         selected = selected[:item_limit]
     if not selected:
@@ -957,6 +963,13 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
     for part in await asyncio.gather(*(resolve_one(c) for c in selected)):
         links.extend(part)
     links = [item for item in links if is_direct_link(item.to_dict())]
+    if season is not None:
+        # 普通（非 push）源的播放项标题季号与目标不符时丢弃；拿不到季号时放行，
+        # 避免把标题不含季号的条目误杀。push 链接的季号已由 _resolve_push_played
+        # 在文件层面过滤，这里再校验一次保持一致。
+        links = [item for item in links
+                 if name_parser.parse(str(item.play_title or "")).season
+                 in (None, season)]
     if episode is not None:
         links = [item for item in links
                  if name_parser.parse(str(item.play_title or "")).episode == episode]

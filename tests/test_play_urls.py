@@ -382,6 +382,52 @@ async def test_push_netdisk_series_filters_episode(service_env):
 
 
 @pytest.mark.asyncio
+async def test_season_title_lies_falls_back_to_file_season(service_env):
+    """搜索结果标题写错季号也要能取到目标季：pansou 的「风骚律师 第一季」
+    实际是 S01-S06 合集，按第 6 季取链时应回退到该条目并按文件级季号挑选。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.path == "/config":
+            return httpx.Response(200, json={"sites": [
+                {"name": "盘搜[盘](DS)", "api": "http://drpys.test/api/pan",
+                 "searchable": True},
+                {"name": "推送代理(DS)", "api": "http://drpys.test/api/push_agent",
+                 "searchable": False},
+            ]})
+        if request.url.path.endswith("/push_agent"):
+            if params.get("ac") == "vod":
+                return httpx.Response(200, json={"list": [{
+                    "vod_name": "风骚律师",
+                    "vod_play_from": "Quark-x",
+                    "vod_play_url": "风骚律师.S01E02.mp4$tok1#风骚律师.S06E02.mp4$tok6"}]})
+            play = str(params.get("play") or "")
+            return httpx.Response(200, json={
+                "parse": 0,
+                "url": f"https://cdn.quark.test/{play}.mp4",
+                "header": {"Cookie": "c=1"}})
+        if params.get("ac") == "detail":
+            return httpx.Response(200, json={"list": [{
+                "vod_name": "风骚律师 第一季", "vod_play_from": "夸克",
+                "vod_play_url": "夸克网盘$push://https://pan.quark.cn/s/shareabc"}]})
+        if "play" in params:
+            return httpx.Response(200, json={
+                "parse": 0, "url": "push://https://pan.quark.cn/s/shareabc"})
+        return httpx.Response(200, json={
+            "list": [{"vod_id": "v1", "vod_name": "风骚律师 第一季"}]})
+
+    def factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    svc = PlayUrlService(service_env, client_factory=factory)
+    result = await svc.search("风骚律师", season=6, episode=2, limit=1, max_links=5,
+                              use_cache=False, playable_only=True, timeout=5.0)
+    assert [link["url"] for link in result["links"]] == \
+        ["https://cdn.quark.test/tok6.mp4"]
+    assert result["links"][0]["play_title"] == "风骚律师.S06E02.mp4"
+
+
+@pytest.mark.asyncio
 async def test_push_resolve_skips_wrong_season(service_env):
     """push_agent 详情含多季时，按目标季过滤，避免“要第 5 季却播第 1 季”。"""
 
