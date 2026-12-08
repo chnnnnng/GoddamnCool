@@ -66,7 +66,11 @@ async def get_catalog(vtype: str, catalog_id: str, *, extra: dict | None = None,
         return []
 
     previews = [stremio.to_preview(m) for m in metas]
-    db.set_cache(path, cache_key, previews, ttl)
+    if previews:
+        db.set_cache(path, cache_key, previews, ttl)
+    else:
+        # 空结果多半是 TMDB 抖动/超时：不写缓存，否则一次失败会长期显示 0 条
+        log.warning("catalog %s/%s 返回空结果，暂不缓存", vtype, catalog_id)
     return previews[offset:offset + page_size]
 
 

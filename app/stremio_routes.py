@@ -135,7 +135,11 @@ def _parse_extra(extra_path: str | None, request: Request) -> dict:
         raw = extra_path[:-5] if extra_path.endswith(".json") else extra_path
         out.update(dict(parse_qsl(raw, keep_blank_values=True)))
     for key, value in request.query_params.items():
-        out.setdefault(key, value)
+        if key == "extra":
+            # 部分 Stremio 客户端用 ?extra=search%3Dxxx 传参，需要再解一层
+            out.update(dict(parse_qsl(value, keep_blank_values=True)))
+        else:
+            out.setdefault(key, value)
     return out
 
 

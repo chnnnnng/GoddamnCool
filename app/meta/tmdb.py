@@ -19,6 +19,16 @@ log = logging.getLogger(__name__)
 
 _LANG_ZH, _LANG_EN = "zh-CN", "en-US"
 _HOST_REFRESH = 86400.0
+# 最近一次可用的 CheckTMDB IP 持久化到 kv_cache，重启后直接复用，
+# 避免每次冷启动都先踩一遍慢速/污染的域名。
+_HOST_CACHE_KEY = "gdc:tmdb:host"
+# 国内直连 TMDB 抖动大：连接阶段短超时，尽快回退到 CheckTMDB IP；
+# 读取阶段给足时间，避免正常但较慢的响应被误杀。
+_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=6.0)
+# catalog 富化（TMDB ID -> IMDb ID）并发度与单项限时：冷启动时若按低并发
+# 串行补 ID，总耗时可能超过 Stremio 的请求超时，表现为“搜索 0 条”。
+_ENRICH_CONCURRENCY = 20
+_ENRICH_TIMEOUT = 6.0
 # tmdb_cache 中 meta 数据的结构版本；缺失/过旧时视为 miss 重新拉取，
 # 这样新增 genres/runtime/分集缩略图等字段后旧缓存会自动刷新。
 META_VERSION = 2
@@ -39,11 +49,27 @@ class TMDBMetaProvider(MetaProvider):
 
     # ---------- 内部：可达性 ----------
 
+    @staticmethod
+    def _load_host() -> str:
+        try:
+            host = db.get_cache(config.DB_PATH, _HOST_CACHE_KEY)
+            return host if isinstance(host, str) else ""
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _save_host(host: str) -> None:
+        try:
+            db.set_cache(config.DB_PATH, _HOST_CACHE_KEY, host, _HOST_REFRESH)
+        except Exception:
+            log.debug("保存 TMDB 主机缓存失败", exc_info=True)
+
     async def _api_get(self, client: httpx.AsyncClient, path: str,
                        params: dict | None = None) -> httpx.Response:
         global _HOST_REFRESH  # noqa: F841  (keep style consistent)
         if time.time() - self._host_ts >= _HOST_REFRESH:
-            self._host, self._host_ts = config.TMDB_API_HOST, time.time()
+            self._host = self._load_host() or config.TMDB_API_HOST
+            self._host_ts = time.time()
         try:
             return await self._get(client, self._host, path, params)
         except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -51,7 +77,13 @@ class TMDBMetaProvider(MetaProvider):
             if ip and ip != self._host:
                 log.info("TMDB 连接失败，改用 CheckTMDB IP 直连: %s", ip)
                 self._host, self._host_ts = ip, time.time()
-            elif self._host == config.TMDB_API_HOST:
+                self._save_host(ip)
+            elif self._host != config.TMDB_API_HOST:
+                # 之前固定的 IP 也失效了：退回域名重新探测，避免 24h 内一直用坏 IP
+                log.warning("TMDB 固定 IP 失效，回退域名: %s", self._host)
+                self._host, self._host_ts = config.TMDB_API_HOST, time.time()
+                self._save_host("")
+            else:
                 raise
         last_err: Exception = RuntimeError("unreachable")
         for _ in range(2):
@@ -145,15 +177,15 @@ class TMDBMetaProvider(MetaProvider):
         return [v for eps in per_batch for v in eps]
 
     async def _external_ids(self, client, vtype: str, tmdb_id) -> dict:
-        """TMDB search/find 结果不带 imdb_id，需要补调 external_ids。"""
+        """TMDB search/find 结果不带 imdb_id，需要补调 external_ids。
+
+        失败时直接抛出：调用方必须区分“确实没有 IMDb”与“这次请求失败”，
+        否则会把失败当成空映射缓存起来，导致该条目长期消失。
+        """
         kind_path = "movie" if vtype == "movie" else "tv"
-        try:
-            r = await self._api_get(client, f"/{kind_path}/{tmdb_id}/external_ids")
-            r.raise_for_status()
-            return r.json()
-        except Exception as e:
-            log.warning("补调 external_ids 失败 %s/%s: %s", kind_path, tmdb_id, e)
-            return {}
+        r = await self._api_get(client, f"/{kind_path}/{tmdb_id}/external_ids")
+        r.raise_for_status()
+        return r.json()
 
     async def _detail(self, client, vtype: str, tmdb_id) -> dict:
         """详情（含 genres/runtime/videos/credits/external_ids），失败抛异常。"""
@@ -217,13 +249,22 @@ class TMDBMetaProvider(MetaProvider):
             self._genres[vtype] = {}
         return self._genres[vtype]
 
-    async def _imdb_for(self, client, vtype: str, tmdb_id, db_path: str) -> str:
-        """解析并缓存 TMDB ID → IMDb ID（无 IMDb 时缓存空串，避免重复请求）。"""
+    async def _imdb_for(self, client, vtype: str, tmdb_id,
+                        db_path: str) -> str | None:
+        """解析 TMDB ID → IMDb ID。
+
+        确实没有 IMDb 时缓存空串；请求失败时返回 None 且**不写缓存**，
+        这样下一次搜索会重试，而不是把该条目长期丢弃。
+        """
         cache_id = f"map:{vtype}:{tmdb_id}"
         cached = db.get_tmdb_meta(db_path, cache_id, vtype, ttl=config.TMDB_META_TTL)
         if cached is not None:
             return cached.get("imdb_id") or ""
-        ext = await self._external_ids(client, vtype, tmdb_id)
+        try:
+            ext = await self._external_ids(client, vtype, tmdb_id)
+        except Exception as e:
+            log.warning("补调 external_ids 失败 %s/%s: %s", vtype, tmdb_id, e)
+            return None
         imdb_id = (ext.get("imdb_id") or "").strip()
         db.save_tmdb_meta(db_path, cache_id, vtype, {"imdb_id": imdb_id})
         return imdb_id
@@ -232,14 +273,20 @@ class TMDBMetaProvider(MetaProvider):
                               db_path: str) -> list[VideoMeta]:
         """把 TMDB 列表结果转成 VideoMeta；补 IMDb ID，丢弃无 IMDb 的条目。"""
         genre_map = await self._genre_names(client, vtype)
-        sem = asyncio.Semaphore(5)
+        sem = asyncio.Semaphore(_ENRICH_CONCURRENCY)
 
         async def one(item: dict) -> VideoMeta | None:
             tmdb_id = item.get("id")
             if not tmdb_id:
                 return None
             async with sem:
-                imdb_id = await self._imdb_for(client, vtype, tmdb_id, db_path)
+                try:
+                    imdb_id = await asyncio.wait_for(
+                        self._imdb_for(client, vtype, tmdb_id, db_path),
+                        timeout=_ENRICH_TIMEOUT)
+                except asyncio.TimeoutError:
+                    log.warning("补充 IMDb ID 超时 %s/%s", vtype, tmdb_id)
+                    return None
             if not imdb_id:
                 return None
             date = item.get("release_date") or item.get("first_air_date") or ""
@@ -267,7 +314,7 @@ class TMDBMetaProvider(MetaProvider):
             return []
         path = db_path or config.DB_PATH
         kind = "movie" if vtype == "movie" else "tv"
-        async with httpx.AsyncClient(timeout=15, transport=transport,
+        async with httpx.AsyncClient(timeout=_TIMEOUT, transport=transport,
                                      params={"api_key": key}) as client:
             r = await self._api_get(client, f"/trending/{kind}/day",
                                     {"language": language, "page": page})
@@ -299,7 +346,7 @@ class TMDBMetaProvider(MetaProvider):
             start = today - datetime.timedelta(days=60)
             params[f"{recent}.gte"] = start.isoformat()
             params[f"{recent}.lte"] = today.isoformat()
-        async with httpx.AsyncClient(timeout=15, transport=transport,
+        async with httpx.AsyncClient(timeout=_TIMEOUT, transport=transport,
                                      params={"api_key": key}) as client:
             r = await self._api_get(client, f"/discover/{kind}", params)
             r.raise_for_status()
@@ -315,7 +362,7 @@ class TMDBMetaProvider(MetaProvider):
             return []
         path = db_path or config.DB_PATH
         kind = "movie" if vtype == "movie" else "tv"
-        async with httpx.AsyncClient(timeout=15, transport=transport,
+        async with httpx.AsyncClient(timeout=_TIMEOUT, transport=transport,
                                      params={"api_key": key}) as client:
             r = await self._api_get(client, f"/search/{kind}",
                                     {"query": kw, "language": language,
@@ -366,7 +413,7 @@ class TMDBMetaProvider(MetaProvider):
 
         meta_rec = {"source_id": source_id, "source_kind": source_kind, "vtype": vtype}
         try:
-            async with httpx.AsyncClient(timeout=10, transport=transport,
+            async with httpx.AsyncClient(timeout=_TIMEOUT, transport=transport,
                                          params={"api_key": key}) as client:
                 if source_kind == "imdb":
                     zh, en = await asyncio.gather(
@@ -463,7 +510,7 @@ class TMDBMetaProvider(MetaProvider):
             return None, ""
 
         try:
-            async with httpx.AsyncClient(timeout=10, params={"api_key": key}) as client:
+            async with httpx.AsyncClient(timeout=_TIMEOUT, params={"api_key": key}) as client:
                 search_path = "/search/movie" if vtype == "movie" else "/search/tv"
                 r = await self._api_get(client, search_path, {
                     "query": kw,
