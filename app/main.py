@@ -3,6 +3,7 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from . import config, db, settings
@@ -24,6 +25,9 @@ app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
     expose_headers=["X-Addon-Status"],
 )
+# Stremio 在跨境链路上有 10s 超时，而回源 VPS 的线路会丢包，几 KB 的 JSON
+# 也要占好几个包；压缩后通常一两个包就能送完，显著减少重传导致的十几秒停顿。
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 class NoStoreStaticFiles(StaticFiles):
@@ -85,4 +89,9 @@ async def startup():
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="info")
+    # 公网入口在 VPS 的 Caddy，回源经 WireGuard。Caddy 会长期复用回源连接，
+    # 若 uvicorn 默认 5s 就关连接，Caddy 下一次请求可能写到已关闭的连接上，
+    # 表现为偶发 502（后端日志里没有该请求）。把回源 keep-alive 放到比 Caddy
+    # 空闲回收更久，让 Caddy 先关，避免“打到死连接”。
+    uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="info",
+                timeout_keep_alive=120)
