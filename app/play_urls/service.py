@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import re
@@ -188,27 +187,27 @@ class PlayUrlService:
                 sites.append(site)
         return sites, errors
 
-    async def _resolve_inline(self, check_client, collect_tasks: dict,
+    async def _resolve_inline(self, check_client, task_queue: asyncio.Queue,
                               links: list, success_sources: list, *,
                               max_links: int, limit: int, check_timeout: float,
                               ok_limit: int | None, progress: list) -> None:
-        """边收源边检查：每完成一个源就立即并发检查它的链接，通过即写入 progress。
+        """边收源边检查：源一结束取链就立即并发检查，通过即写入 progress。
 
-        与「全部源取链完再统一检查」相比，慢源（如盘搜的网盘解析）不再拖住快源
-        已确认可播的结果，冷启动时客户端超时前更可能拿到部分直链；最终仍按
-        /config 源顺序归并，保持服务端排序语义不变。
+        队列由调用方在创建取链任务时立即投递，因此不必等所有源搜索完才开始
+        检查；慢源（如盘搜的网盘解析）不会再拖住快源已确认可播的结果，冷启动
+        时客户端超时前更可能拿到部分直链。最终仍按 /config 源顺序归并。
         """
         by_rank: list[tuple[int, str, list]] = []
-        pending = set(collect_tasks)
         drain_sem = asyncio.Semaphore(4)   # 限制并发检查的源数，避免探测洪峰
         stop_after = ok_limit if (ok_limit and ok_limit > 0) else 64
 
-        async def drain(task):
-            rank, name = collect_tasks[task]
+        async def drain(item):
+            task, rank, name = item
             try:
-                source_links = task.result()
-            except Exception as exc:
-                log.info("取链失败（源 %s）：%s", name, exc)
+                source_links = await task
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError):
+                    log.info("取链失败（源 %s）：%s", name, exc)
                 return
             if not source_links:
                 return
@@ -226,12 +225,12 @@ class PlayUrlService:
             by_rank.append((rank, name, items))
 
         drains: list = []
-        while pending:
-            done, pending = await asyncio.wait(
-                pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                drains.append(asyncio.create_task(drain(task)))
-        await asyncio.gather(*drains)
+        while True:
+            item = await task_queue.get()
+            if item is None:
+                break
+            drains.append(asyncio.create_task(drain(item)))
+        await asyncio.gather(*drains, return_exceptions=True)
         for _rank, name, source_links in sorted(by_rank, key=lambda item: item[0]):
             success_sources.append(name)
             links.extend(source_links[:max(0, max_links - len(links))])
@@ -291,13 +290,14 @@ class PlayUrlService:
             sub_codes = dc.parse_subs(default_sub)
         ttl = float(settings.get("DRPYS_CACHE_TTL"))
         normalized_keyword = re.sub(r"\s+", "", keyword).lower()
-        # v17：镜像归并（同一影片/集的多条同内容 CDN 线路只留一条）+ 修掉把
-        # vod_remarks 的「第N集/全N集」当清晰度展示的问题，并放宽 Stremio 侧
-        # 有效源数量（覆盖优先）。旧缓存可能包含大量重复镜像线路，作废重取。
-        cache_key = (f"drpys:v17:{normalized_keyword}"
+        # v19：Stremio 检索只缓存“检查通过”的链接（v18 起），并且 v19 调整了
+        # 可达性检查语义：HLS 只读播放列表前缀、不探测首片，避免慢 CDN 上的
+        # 正常片源被 2s 超时误杀。旧版本写下的“某源缺失”缓存不能复用，作废。
+        cache_key = (f"drpys:v19:{normalized_keyword}"
                      f"|{','.join(source_keys)}|{','.join(sub_codes)}"
                      f"|{limit}|{source_item_limit}|{max_links}|{int(check)}"
-                     f"|p{int(playable_only)}|s{season if season is not None else ''}"
+                     f"|p{int(playable_only)}|o{int(only_ok)}|c{int(check_all)}"
+                     f"|s{season if season is not None else ''}"
                      f"|e{episode if episode is not None else ''}"
                      f"|y{year or ''}|k{ok_limit or 0}")
         if use_cache and ttl > 0:
@@ -363,7 +363,21 @@ class PlayUrlService:
                         # 检查时，慢源不再拖到客户端超时还拿不到任何直链。
                         inline_check = bool(check and check_all
                                             and progress is not None)
+                        inline_queue = asyncio.Queue() if inline_check else None
+                        inline_runner = None
+                        check_client = None
                         try:
+                            if inline_queue is not None:
+                                checked_inline = True
+                                check_client = self._new_client(
+                                    timeout=check_timeout,
+                                    follow_redirects=False)
+                                inline_runner = asyncio.create_task(
+                                    self._resolve_inline(
+                                        check_client, inline_queue, links,
+                                        success_sources, max_links=max_links,
+                                        limit=limit, check_timeout=check_timeout,
+                                        ok_limit=ok_limit, progress=progress))
                             for finished in asyncio.as_completed(site_tasks):
                                 rank, name, api, extend, items, error, resp_headers = \
                                     await finished
@@ -387,23 +401,19 @@ class PlayUrlService:
                                         concurrency=4,
                                         push_api=push_api, push_extend=push_extend))
                                     collect_tasks[task] = (rank, name)
+                                    if inline_queue is not None:
+                                        # 立即投递：检查与后续源的搜索/取链并行，
+                                        # 不再等慢源全部结束才开始首轮检查。
+                                        inline_queue.put_nowait((task, rank, name))
                                 # 适当多试几个源以覆盖“前几个源都是磁力/解析链”的情况，
                                 # 但不再像原来那样为凑满 limit 个成功源而等遍全部慢源；
                                 # 网盘源尚未消费时多等一会，确保它们拿到名额。
                                 if (len(collect_tasks) >= collect_cap
                                         and not netdisk_ranks):
                                     break
-                            if inline_check:
-                                checked_inline = True
-                                async with contextlib.AsyncExitStack() as stack:
-                                    check_client = await stack.enter_async_context(
-                                        self._new_client(timeout=check_timeout,
-                                                         follow_redirects=False))
-                                    await self._resolve_inline(
-                                        check_client, collect_tasks, links,
-                                        success_sources, max_links=max_links,
-                                        limit=limit, check_timeout=check_timeout,
-                                        ok_limit=ok_limit, progress=progress)
+                            if inline_runner is not None:
+                                inline_queue.put_nowait(None)
+                                await inline_runner
                             else:
                                 # 并发取链，但按 /config 顺序合并，保证服务端排序语义；
                                 # 取满 limit 个有效源后停止。
@@ -420,6 +430,8 @@ class PlayUrlService:
                                     if len(success_sources) >= limit:
                                         break
                         finally:
+                            if inline_runner is not None and not inline_runner.done():
+                                inline_runner.cancel()
                             for task in site_tasks:
                                 if not task.done():
                                     task.cancel()
@@ -428,6 +440,11 @@ class PlayUrlService:
                                     task.cancel()
                             await asyncio.gather(*site_tasks, *collect_tasks,
                                                  return_exceptions=True)
+                            if inline_runner is not None:
+                                await asyncio.gather(inline_runner,
+                                                     return_exceptions=True)
+                            if check_client is not None:
+                                await check_client.aclose()
                         result["links"] = [link.to_dict() for link in links]
                         result["sources"] = success_sources
 
@@ -474,12 +491,24 @@ class PlayUrlService:
             meta={"keyword": keyword[:50], "sources": len(result["sources"]),
                   "links": len(result["links"])})
         if use_cache and ttl > 0:
-            if result["links"]:
+            cache_result = result
+            if only_ok and check:
+                # check=None / False 的链接不能写进长缓存：DNS 抖动或慢主机
+                # 会让它暂时不可用，若缓存 TTL 是小时级，用户会在很久内都
+                # 看不到这个源。只缓存真正验证通过的链接，其余走短 TTL。
+                verified = [
+                    link for link in result["links"]
+                    if isinstance(link.get("check"), dict)
+                    and link["check"].get("ok") is True
+                ]
+                cache_result = {**result, "links": verified}
+            if cache_result["links"]:
                 # 网盘直链是带签名的临时地址（夸克约 1 天，百度 expires=8h），
                 # 缩短缓存避免返回过期链接。百度线路没有 Cookie，只看 Cookie 会
                 # 漏判，所以用 is_netdisk_link 按 CDN 主机/netdisk UA 一起识别。
-                has_pan = any(dc.is_netdisk_link(link) for link in result["links"])
-                db.set_cache(self.db_path, cache_key, result,
+                has_pan = any(dc.is_netdisk_link(link)
+                              for link in cache_result["links"])
+                db.set_cache(self.db_path, cache_key, cache_result,
                              min(ttl, _PAN_CACHE_TTL) if has_pan else ttl)
             else:
                 # 空结果也缓存（短 TTL）：中英文名并发兜底时，没人命中英文名
@@ -494,7 +523,7 @@ class PlayUrlService:
                     # 把一次坏结果锁死十几分钟。完全没返回条目（如英文名在中文
                     # 标题里命不中）才长缓存，省去每次都重跑的完整取链。
                     empty_ttl = min(ttl, 120 if result.get("had_items") else 900)
-                    db.set_cache(self.db_path, cache_key, result, empty_ttl)
+                    db.set_cache(self.db_path, cache_key, cache_result, empty_ttl)
         return self._finalize(result, only_ok, keyword)
 
     async def search_many(self, keywords: list, **kwargs) -> dict:

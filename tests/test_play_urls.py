@@ -1036,7 +1036,7 @@ async def test_check_link_master_playlist_uses_highest_resolution(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_check_link_master_resolution_without_metadata(monkeypatch):
-    """Stremio 用 metadata=False 也要校验变体首分片，但不做时长/大小元数据请求。"""
+    """Stremio 用 metadata=False 只读 master/变体播放列表，不探测首分片。"""
     async def public(url):
         return True
 
@@ -1070,10 +1070,9 @@ async def test_check_link_master_resolution_without_metadata(monkeypatch):
     assert result["meta"]["resolution"] == "1920x1080"
     assert result["meta"]["duration"] == "10:00"
     assert ("GET", "/high/index.m3u8") in requested
-    assert ("GET", "/high/seg.ts") in requested
-    # metadata=False 不估算时长/大小，因此不会对分片发 HEAD
-    assert not any(method == "HEAD" and path == "/high/seg.ts"
-                   for method, path in requested)
+    # Stremio 路径不探测首片：慢 CDN（如 4K影视）的首片经常超过检查超时，
+    # 探测会把正常片源误判为坏链，播放器自己会取片并重试。
+    assert ("GET", "/high/seg.ts") not in requested
 
 
 @pytest.mark.asyncio
@@ -1109,9 +1108,10 @@ async def test_check_link_master_playlist_uses_best_variant(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("metadata", [False, True])
-async def test_check_link_rejects_hls_when_first_segment_fails(monkeypatch, metadata):
-    """master/变体播放列表都正常，但首个分片 502：不能再判为可播放。"""
+@pytest.mark.parametrize("metadata,expect_ok", [(False, True), (True, False)])
+async def test_check_link_first_segment_policy_by_metadata(monkeypatch, metadata,
+                                                           expect_ok):
+    """首个分片 502：普通 API 判死；Stremio 只读播放列表，交由播放器重试。"""
     async def public(url):
         return True
 
@@ -1141,8 +1141,11 @@ async def test_check_link_rejects_hls_when_first_segment_fails(monkeypatch, meta
         result = await dc.check_link(check_client,
                                      "https://media.test/20241011/QFGRoztl/index.m3u8",
                                      {}, 2.0, metadata=metadata)
-    assert result["ok"] is False
-    assert "首个分片" in result["error"]
+    assert result["ok"] is expect_ok
+    if expect_ok:
+        assert result["error"] is None
+    else:
+        assert "首个分片" in result["error"]
 
 
 @pytest.mark.asyncio

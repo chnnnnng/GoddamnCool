@@ -9,7 +9,11 @@ import asyncio
 import ipaddress
 import json
 import logging
+import os
+import random
 import re
+import socket
+import struct
 import time
 import unicodedata
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
@@ -828,12 +832,25 @@ def parse_play_items(vod: dict) -> list:
 
 async def http_json(client: httpx.AsyncClient, url: str, *, timeout: float,
                     method: str = "GET", body=None, admin_auth=None):
-    """GET/POST 一个 JSON 接口；admin_auth 为 (user, password) 时加 Basic 头。"""
-    try:
-        resp = await client.request(method, url, json=body, auth=admin_auth,
-                                    timeout=timeout)
-    except httpx.HTTPError as exc:
-        raise PlayUrlError(f"请求失败 {safe_url(url)}：{exc}") from exc
+    """GET/POST 一个 JSON 接口；admin_auth 为 (user, password) 时加 Basic 头。
+
+    GET 请求遇到超时/连接错误时重试一次：drpyS 的源模块内部也有 5s 超时，
+    4K影视的上游（4kvms.com）偶发首包超时，一次抖动就会让整条源在本轮消失。
+    """
+    attempts = 2 if method.upper() == "GET" else 1
+    resp = None
+    for attempt in range(attempts):
+        try:
+            resp = await client.request(method, url, json=body, auth=admin_auth,
+                                        timeout=timeout)
+            break
+        except httpx.HTTPError as exc:
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.3)
+                continue
+            raise PlayUrlError(f"请求失败 {safe_url(url)}：{exc}") from exc
+    if resp is None:
+        raise PlayUrlError(f"请求失败 {safe_url(url)}：未知错误")
     if resp.status_code >= 400:
         text = resp.text[:500]
         raise PlayUrlError(f"HTTP {resp.status_code} {safe_url(url)}：{text}",
@@ -1112,6 +1129,10 @@ async def collect_source_links(client: httpx.AsyncClient, candidates: list,
 
 # m3u8 元数据读取上限：超过就认为列表不完整，不再累加时长（避免严重低估）
 _M3U8_META_LIMIT = 2 * 1024 * 1024
+# Stremio 可达性检查不需要完整播放列表：读到首个变体/分片即可判定可播。
+# 4K影视等源的单条 m3u8 常有 100~200KB、CDN 只有几十 KB/s，完整读取会
+# 轻易吃掉 2s 检查超时，导致正常链接被判失败。24KB 已能覆盖上千个分片声明。
+_M3U8_PROBE_LIMIT = 24 * 1024
 
 
 def _has_emby_token(headers: dict) -> bool:
@@ -1129,6 +1150,189 @@ def _strip_query_param(url: str, name: str) -> str:
                        urlencode(kept), parts.fragment))
 
 
+# DNS 解析缓存：本机 DNS 走 Tailscale MagicDNS，单次解析可能 0.7~5s，
+# 十几路并发检查时经常超时，把正常 CDN 误判成“非公网”而直接跳过。
+# 这里优先直连公共 DNS（绕过 MagicDNS 的慢路径），失败再回退系统解析；
+# 成功缓存 5 分钟、失败缓存 15 秒，避免重复查询又允许瞬时故障自愈。
+_DNS_CACHE_TTL = 300.0
+_DNS_ERROR_TTL = 15.0
+_DNS_TIMEOUT = 2.5
+_DNS_SERVERS = tuple(
+    value.strip()
+    for value in os.environ.get("DRPYS_DNS_SERVERS", "223.5.5.5,119.29.29.29").split(",")
+    if value.strip()
+)
+_dns_cache: dict[str, tuple[float, list[str] | None]] = {}
+# 同一个主机名的并发解析合并成一次：一次冷启动会同时检查几十条链接，
+# 其中分片/播放列表常共用 CDN 域名，重复向公共 DNS 发问容易被限流，
+# 进而把整个域名短暂判成“解析失败”。
+_dns_inflight: dict[str, asyncio.Future] = {}
+
+
+def _dns_packet(host: str, qtype: int, ident: int) -> bytes:
+    labels = host.rstrip(".").split(".")
+    name = b"".join(bytes([len(label)]) + label.encode("idna") for label in labels)
+    return (struct.pack("!HHHHHH", ident, 0x0100, 1, 0, 0, 0)
+            + name + b"\x00" + struct.pack("!HH", qtype, 1))
+
+
+def _parse_dns_packet(data: bytes, ident: int) -> list[str]:
+    if len(data) < 12 or struct.unpack("!H", data[:2])[0] != ident:
+        return []
+    _tid, _flags, qdcount, ancount, _ns, _ar = struct.unpack("!HHHHHH", data[:12])
+    offset = 12
+
+    def skip_name(pos: int) -> int:
+        while pos < len(data):
+            length = data[pos]
+            if length == 0:
+                return pos + 1
+            if length & 0xC0 == 0xC0:
+                return pos + 2
+            pos += 1 + length
+        return pos
+
+    try:
+        for _ in range(qdcount):
+            offset = skip_name(offset) + 4
+        addresses: list[str] = []
+        for _ in range(ancount):
+            offset = skip_name(offset)
+            rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[offset:offset + 10])
+            offset += 10
+            rdata = data[offset:offset + rdlen]
+            offset += rdlen
+            if rtype == 1 and rdlen == 4:
+                addresses.append(str(ipaddress.IPv4Address(rdata)))
+            elif rtype == 28 and rdlen == 16:
+                addresses.append(str(ipaddress.IPv6Address(rdata)))
+        return addresses
+    except (struct.error, IndexError, ValueError):
+        return []
+
+
+async def _dns_query(host: str, server: str, qtype: int) -> list[str]:
+    loop = asyncio.get_running_loop()
+    try:
+        # 配置项都是字面量 IPv4，直接用 sockaddr 发包；不要走 getaddrinfo，
+        # 否则仍会占用默认线程池，系统 DNS 变慢时会被其他解析请求拖死。
+        sockaddr = (str(ipaddress.IPv4Address(server)), 53)
+        family = socket.AF_INET
+    except ValueError:
+        infos = await loop.getaddrinfo(server, 53, family=socket.AF_INET,
+                                       type=socket.SOCK_DGRAM)
+        family, _type, _proto, _canon, sockaddr = infos[0]
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    ident = random.randrange(0, 65536)
+    try:
+        await loop.sock_sendto(sock, _dns_packet(host, qtype, ident), sockaddr)
+        end = loop.time() + _DNS_TIMEOUT
+        while True:
+            remaining = end - loop.time()
+            if remaining <= 0:
+                return []
+            data, _addr = await asyncio.wait_for(
+                loop.sock_recvfrom(sock, 4096), timeout=remaining)
+            parsed = _parse_dns_packet(data, ident)
+            if parsed:
+                return parsed
+    finally:
+        sock.close()
+
+
+async def _public_dns(host: str, qtype: int) -> list[str]:
+    """并行询问公共 DNS（默认只取 A，避免先返回 IPv6 导致后续探测走不通）。"""
+    tasks = [asyncio.create_task(_dns_query(host, server, qtype))
+             for server in _DNS_SERVERS]
+    pending = set(tasks)
+    addresses: list[str] = []
+    end = asyncio.get_running_loop().time() + _DNS_TIMEOUT + 0.5
+    try:
+        while pending and not addresses:
+            remaining = end - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED,
+                timeout=remaining)
+            for task in done:
+                try:
+                    batch = task.result()
+                except Exception:
+                    continue
+                for address in batch:
+                    if address not in addresses:
+                        addresses.append(address)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return addresses
+
+
+async def _resolve_host_uncached(host: str) -> list[str] | None:
+    """真正发起解析；结果交给 _resolve_host 缓存。"""
+    addresses: list[str] = []
+    if _DNS_SERVERS:
+        addresses = await _public_dns(host, 1)
+        if not addresses:
+            addresses = await _public_dns(host, 28)
+    if not addresses:
+        # 回退系统解析（可解析内网/MagicDNS 名称），但同样限制总时长。
+        try:
+            infos = await asyncio.wait_for(
+                asyncio.get_running_loop().getaddrinfo(host, None),
+                timeout=5.0)
+            for info in infos or []:
+                try:
+                    address = str(ipaddress.ip_address(info[4][0]))
+                except ValueError:
+                    continue
+                if address not in addresses:
+                    addresses.append(address)
+        except Exception as exc:
+            log.info("DNS 解析失败 %s：%s", host, exc)
+    return addresses or None
+
+
+async def _resolve_host(host: str) -> list[str] | None:
+    """解析主机名并缓存结果；失败返回 None（不抛异常）。
+
+    同一主机名的并发调用共享一次解析，避免冷启动时几十路探测同时向
+    公共 DNS 发问触发限流，把正常域名短暂误判为解析失败。
+    """
+    now = time.monotonic()
+    cached = _dns_cache.get(host)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    inflight = _dns_inflight.get(host)
+    if inflight is not None:
+        try:
+            return await asyncio.shield(inflight)
+        except Exception:
+            return None
+    fut = asyncio.get_running_loop().create_future()
+    _dns_inflight[host] = fut
+    try:
+        try:
+            addresses = await _resolve_host_uncached(host)
+        except BaseException:
+            if not fut.done():
+                fut.set_result(None)
+            raise
+        if addresses:
+            _dns_cache[host] = (time.monotonic() + _DNS_CACHE_TTL, addresses)
+        else:
+            _dns_cache[host] = (time.monotonic() + _DNS_ERROR_TTL, None)
+        if not fut.done():
+            fut.set_result(addresses)
+        return addresses
+    finally:
+        _dns_inflight.pop(host, None)
+
+
 async def _is_public_http_url(url: str) -> bool:
     """服务端探测前的安全门槛：只放行公网 http(s) 地址，防 SSRF。"""
     parts = urlsplit(url)
@@ -1141,17 +1345,13 @@ async def _is_public_http_url(url: str) -> bool:
         literal = ipaddress.ip_address(host)
         addresses = [literal]
     except ValueError:
-        try:
-            infos = await asyncio.wait_for(
-                asyncio.get_running_loop().getaddrinfo(host, None), timeout=2.0)
-        except Exception:
-            return False
-        if not infos:
+        resolved = await _resolve_host(host)
+        if not resolved:
             return False
         addresses = []
-        for info in infos:
+        for value in resolved:
             try:
-                addresses.append(ipaddress.ip_address(info[4][0]))
+                addresses.append(ipaddress.ip_address(value))
             except ValueError:
                 return False
     return all(not (addr.is_private or addr.is_loopback or addr.is_link_local
@@ -1319,7 +1519,8 @@ _SEGMENT_PROBE_BYTES = 1024
 
 async def _fetch_playlist_text(client: httpx.AsyncClient, url: str,
                                request_headers: dict, timeout: float,
-                               depth: int = 0) -> tuple[str | None, int | None, bool]:
+                               depth: int = 0,
+                               limit: int = _M3U8_META_LIMIT) -> tuple[str | None, int | None, bool]:
     """GET 播放列表正文并手动跟随安全重定向，返回 (正文, 状态码, 是否完整)。"""
     if not await _is_public_http_url(url):
         return None, None, False
@@ -1337,22 +1538,24 @@ async def _fetch_playlist_text(client: httpx.AsyncClient, url: str,
                 if not target or not await _is_public_http_url(target):
                     return None, status, False
                 return await _fetch_playlist_text(
-                    client, target, request_headers, timeout, depth + 1)
+                    client, target, request_headers, timeout, depth + 1,
+                    limit=limit)
             if status >= 400:
                 return None, status, False
-            raw = await _read_limited(resp, _M3U8_META_LIMIT)
+            raw = await _read_limited(resp, limit)
     except Exception:
         return None, None, False
     text = raw.decode("utf-8", "replace")
     if "#EXTM3U" not in text.lstrip("\ufeff \t\r\n")[:4096]:
         return None, status, False
-    complete = "#EXT-X-ENDLIST" in text or len(raw) < _M3U8_META_LIMIT
+    complete = "#EXT-X-ENDLIST" in text or len(raw) < limit
     return text, status, complete
 
 
 async def _probe_segment(client: httpx.AsyncClient, url: str,
                          request_headers: dict, timeout: float,
-                         depth: int = 0, use_range: bool = True) -> dict:
+                         depth: int = 0, use_range: bool = True,
+                         retries: int = 1) -> dict:
     """GET 首个分片前 1KB，确认不是 4xx/5xx、HTML 错误页或空响应。"""
     if not await _is_public_http_url(url):
         return {"ok": False, "status": None, "error": "首个分片不是公网地址"}
@@ -1387,13 +1590,24 @@ async def _probe_segment(client: httpx.AsyncClient, url: str,
             if not chunk:
                 return {"ok": False, "status": status, "error": "首个分片为空"}
             return {"ok": True, "status": status, "error": None}
+    except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout) as exc:
+        # 慢 CDN 偶尔会在 2s 内连不上/读不到首包，重试一次再判死，避免把
+        # 正常片源误判为坏链（4K影视的 CDN 常见这种情况）。
+        if retries > 0:
+            await asyncio.sleep(0.2)
+            return await _probe_segment(client, url, request_headers, timeout,
+                                        depth, use_range, retries - 1)
+        return {"ok": False, "status": None,
+                "error": f"首个分片不可用：{type(exc).__name__} {exc}"}
     except Exception as exc:
-        return {"ok": False, "status": None, "error": f"首个分片不可用：{exc}"}
+        return {"ok": False, "status": None,
+                "error": f"首个分片不可用：{type(exc).__name__} {exc}"}
 
 
 async def _validate_first_segment(client: httpx.AsyncClient, url: str, text: str,
                                   request_headers: dict, timeout: float,
-                                  depth: int = 0) -> dict | None:
+                                  depth: int = 0,
+                                  limit: int = _M3U8_META_LIMIT) -> dict | None:
     """校验媒体播放列表的首个分片；无法定位分片时返回 None（保持旧行为）。"""
     if "#EXT-X-STREAM-INF" in text and "#EXTINF" not in text:
         if depth >= 1:
@@ -1402,12 +1616,13 @@ async def _validate_first_segment(client: httpx.AsyncClient, url: str, text: str
         if not variant:
             return None
         variant_text, status, _ = await _fetch_playlist_text(
-            client, variant["url"], request_headers, timeout)
+            client, variant["url"], request_headers, timeout, limit=limit)
         if variant_text is None:
             return {"ok": False, "status": status,
                     "error": "播放列表变体不可读"}
         return await _validate_first_segment(
-            client, variant["url"], variant_text, request_headers, timeout, depth + 1)
+            client, variant["url"], variant_text, request_headers, timeout,
+            depth + 1, limit=limit)
     segments = _parse_m3u8_segments(text, url)
     if not segments:
         return None
@@ -1524,7 +1739,11 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
     content_type = lowered.get("content-type", "")
     is_playlist = path.endswith(".m3u8") or "mpegurl" in content_type
     is_mp4 = path.endswith((".mp4", ".m4v", ".mov")) or "mp4" in content_type
-    for method in ("HEAD", "GET"):
+    # Stremio 的 HLS 检查只需要播放列表正文：不少 CDN（如 4K影视）对 HEAD
+    # 返回 404、对 GET 返回 200，先 HEAD 纯属浪费 0.1~1s。有声明的类型时也
+    # 可以跳过 HEAD 直接 GET。
+    methods = ("GET",) if (is_playlist and not metadata) else ("HEAD", "GET")
+    for method in methods:
         try:
             if method == "HEAD":
                 resp = await client.head(url, headers=request_headers, timeout=timeout)
@@ -1576,7 +1795,10 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                         if is_playlist:
                             # 播放列表常有几百 KB，截断累加会严重低估时长：
                             # 只有读到完整列表（有 ENDLIST 或未触及上限）才计算。
-                            playlist_limit = _M3U8_META_LIMIT
+                            # Stremio 只做可达性检查时读前缀即可，避免慢 CDN
+                            # 上 100KB+ 的列表把单条检查拖过超时。
+                            playlist_limit = (_M3U8_META_LIMIT if metadata
+                                              else _M3U8_PROBE_LIMIT)
                             raw = await _read_limited(resp, playlist_limit)
                             text = raw.decode("utf-8", "replace")
                             if raw:
@@ -1597,7 +1819,8 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                                     variant_text, variant_status, variant_complete = (
                                         await _fetch_playlist_text(
                                             client, variant["url"],
-                                            request_headers, timeout))
+                                            request_headers, timeout,
+                                            limit=playlist_limit))
                                     if variant_text is None:
                                         return {"ok": False,
                                                 "status": variant_status or status,
@@ -1607,15 +1830,21 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
                                     playlist_url = variant["url"]
                                     playlist_text = variant_text
                                     playlist_complete = variant_complete
-                                segment = await _validate_first_segment(
-                                    client, playlist_url, playlist_text,
-                                    request_headers, timeout)
-                                if segment is not None and not segment.get("ok"):
-                                    return {"ok": False,
-                                            "status": segment.get("status") or status,
-                                            "error": segment.get("error") or "首个分片不可用",
-                                            "meta": meta,
-                                            "ms": int((time.monotonic() - started) * 1000)}
+                                if metadata:
+                                    # 通用 API 需要确认分片真的可播；Stremio
+                                    # 兜底路径不探测分片：慢 CDN（如 4K影视的
+                                    # xhscdn）首片请求经常超过 2s，会把正常片源
+                                    # 误判为坏链，播放器自己会重试/切换线路。
+                                    segment = await _validate_first_segment(
+                                        client, playlist_url, playlist_text,
+                                        request_headers, timeout,
+                                        limit=playlist_limit)
+                                    if segment is not None and not segment.get("ok"):
+                                        return {"ok": False,
+                                                "status": segment.get("status") or status,
+                                                "error": segment.get("error") or "首个分片不可用",
+                                                "meta": meta,
+                                                "ms": int((time.monotonic() - started) * 1000)}
                                 # 播放列表完整时顺便累加时长；Stremio 路径
                                 # 虽然 metadata=False，也需要时长来识别残缺片源。
                                 if playlist_complete:
@@ -1653,11 +1882,11 @@ async def _probe_url(client: httpx.AsyncClient, url: str, request_headers: dict,
             if method == "HEAD":
                 continue  # HEAD 失败不代表不可达，降级 GET 再试
         except httpx.HTTPError as exc:
-            last_error = str(exc)
+            last_error = f"{type(exc).__name__}: {exc}".strip()
             if method == "HEAD":
                 continue
         except Exception as exc:
-            last_error = str(exc)
+            last_error = f"{type(exc).__name__}: {exc}".strip()
             if method == "HEAD":
                 continue
         break
@@ -1675,8 +1904,29 @@ async def check_link(client: httpx.AsyncClient, url: str, headers: dict,
 
     metadata=False 时 HEAD 通过即返回，不给 Stremio 兜底增加无用的元数据请求。
     """
-    if not isinstance(url, str) or not await _is_public_http_url(url):
+    if not isinstance(url, str):
         return {"ok": None, "status": None, "error": "非公网 HTTP(S) 链接，跳过",
+                "meta": {}, "ms": None}
+    if not await _is_public_http_url(url):
+        # 区分“确定是内网/非法地址”和“只是暂时解析不出来”。后者若直接
+        # 判死，冷启动时 DNS 一抖动就会让整个源从缓存里消失；Stremio 路径
+        # 交给播放器再解析/重试，按“暂不可判定但放行”处理。
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        unresolved = False
+        if (parts.scheme.lower() in ("http", "https") and host
+                and host.lower() not in ("localhost", "localhost.localdomain")):
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                unresolved = await _resolve_host(host) is None
+        if metadata or not unresolved:
+            return {"ok": None, "status": None,
+                    "error": "非公网 HTTP(S) 链接，跳过",
+                    "meta": {}, "ms": None}
+        log.info("DNS 暂时解析失败，先放行（Stremio 播放器会重试）：%s",
+                 safe_url(url))
+        return {"ok": True, "status": None, "error": None,
                 "meta": {}, "ms": None}
     started = time.monotonic()
     request_headers = {"User-Agent": "GoddamnCool-play-finder/1.0",
@@ -1684,6 +1934,16 @@ async def check_link(client: httpx.AsyncClient, url: str, headers: dict,
     request_headers.update(headers or {})
     result = await _probe_url(client, url, request_headers, timeout, started,
                               metadata=metadata)
+    if result.get("ok") is not True and result.get("status") is None:
+        error = str(result.get("error") or "")
+        if "Timeout" in error or "timeout" in error:
+            # 播放列表本身在慢 CDN 上偶发首包/读取超时；重试一次，
+            # 仍失败才当作不可播放，避免“一次抖动就整源消失”。
+            await asyncio.sleep(0.2)
+            retried = await _probe_url(client, url, request_headers, timeout,
+                                       started, metadata=metadata)
+            if retried.get("ok") or retried.get("status") is not None:
+                result = retried
     if result.get("status") == 403 and _has_emby_token(headers):
         retry_url = _strip_query_param(url, "api_key")
         if retry_url != url:
@@ -1693,6 +1953,15 @@ async def check_link(client: httpx.AsyncClient, url: str, headers: dict,
                                        timeout, started, metadata=metadata)
             if retried.get("ok"):
                 return retried
+    if (not metadata and result.get("ok") is not True
+            and result.get("status") is None
+            and "Timeout" in str(result.get("error") or "")):
+        # Stremio 路径不探测分片，播放列表首包/读取超时只能说明 CDN 慢（4K影视
+        # 的播放列表 GET 常见 4~5s），不能据此断定链接已死。直接放行，让播放器
+        # 自己重试/切线路；否则一次抖动就会让整个源从缓存里消失数天。
+        return {"ok": True, "status": None, "error": None,
+                "meta": result.get("meta") or {},
+                "ms": result.get("ms")}
     return result
 
 
@@ -1742,8 +2011,15 @@ async def check_links(client: httpx.AsyncClient, links: list,
             done, pending = await asyncio.wait(
                 pending, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                result = task.result()
                 link = tasks[task]
+                try:
+                    result = task.result()
+                except Exception as exc:
+                    # 单条探测异常不能中断整批检查，否则同源其它链接会全部
+                    # 保持 check=None，被非 Stremio 的 only_ok 逻辑永久过滤。
+                    log.info("链接探测异常 %s：%s", safe_url(link.url), exc)
+                    result = {"ok": False, "status": None, "error": str(exc),
+                              "meta": {}, "ms": None}
                 link.check = result
                 checked += 1
                 if result.get("ok") is True:
@@ -1752,6 +2028,10 @@ async def check_links(client: httpx.AsyncClient, links: list,
                         on_ok(link)
                     if ok_count >= stop_after_ok:
                         return checked
+                else:
+                    log.info("链接检查未通过 %s：status=%s error=%s",
+                             safe_url(link.url), result.get("status"),
+                             result.get("error"))
     finally:
         for task in tasks:
             if not task.done():

@@ -73,6 +73,13 @@ class TMDBMetaProvider(MetaProvider):
         try:
             return await self._get(client, self._host, path, params)
         except (httpx.ConnectError, httpx.ConnectTimeout):
+            if self._host != config.TMDB_API_HOST:
+                # IP 直连偶发瞬时超时（跨境线路抖动）时先重试同一 IP 一次，
+                # 不要立刻判死换线；否则每次抖动都要重新拉一遍 CheckTMDB。
+                try:
+                    return await self._get(client, self._host, path, params)
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    pass
             ip = await self._fetch_ip(client)
             if ip and ip != self._host:
                 log.info("TMDB 连接失败，改用 CheckTMDB IP 直连: %s", ip)
