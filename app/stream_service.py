@@ -290,7 +290,7 @@ class StreamService:
         except Exception as exc:
             log.warning("drpys 取链失败：%s", exc)
             return []
-        streams: list[dict] = []
+        candidates: list[tuple[str, dict]] = []
         seen_urls: set[str] = set()
         # search_many 会把中英文名两次搜索的结果合并，同一集可能又出现多条镜像
         # 线路（同源、同集、仅域名不同）。这里在最终成流前再归并一次。
@@ -350,12 +350,30 @@ class StreamService:
             request_headers = link.get("headers")
             if isinstance(request_headers, dict) and request_headers:
                 hints["proxyHeaders"] = {"request": request_headers}
-            streams.append({
+            candidates.append((source, {
                 "url": url,
                 "name": f"drpys · {source}"[:80],
                 "title": title,
                 "behaviorHints": hints,
-            })
-            if len(streams) >= want:
+            }))
+        # 截断到 DRPYS_STREAM_LINKS 时先保证每个源至少留一条：4K影视 等源
+        # 的标题缺少「蓝光/1080P」等关键词，质量排序常把它排到最后，若缓存里
+        # 链接数超过上限，它就会整源消失，看起来像“源没启用/没结果”。
+        # 先按源各取一条，再用剩余名额按原顺序补齐，最后仍按原顺序输出。
+        if len(candidates) <= want:
+            return [stream for _source, stream in candidates]
+        selected: set[int] = set()
+        sources: set[str] = set()
+        for index, (source, _stream) in enumerate(candidates):
+            if source in sources:
+                continue
+            sources.add(source)
+            selected.add(index)
+            if len(selected) >= want:
                 break
-        return streams
+        for index in range(len(candidates)):
+            if len(selected) >= want:
+                break
+            selected.add(index)
+        return [stream for index, (_source, stream) in enumerate(candidates)
+                if index in selected]
