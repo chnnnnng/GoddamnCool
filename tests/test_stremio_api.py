@@ -139,6 +139,60 @@ def test_stream_movie_hit(monkeypatch):
     assert FakePlayUrlService.last_kwargs["playable_only"] is True
 
 
+def test_stream_inserts_searching_notice_when_no_result(monkeypatch):
+    """后台仍在取链且暂无结果时，置顶一条“正在搜索中”的提示流。"""
+    svc, user = patch_service(
+        monkeypatch, [], {"imdb_id": "tt0848228", "name": "The Avengers",
+                          "name_zh": "复仇者联盟", "type": "movie",
+                          "releaseInfo": "2012"})
+
+    async def fake_progress(*args, **kwargs):
+        return [], "正在搜索中，请稍后刷新", True
+
+    monkeypatch.setattr(svc, "get_streams_with_progress", fake_progress)
+    r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0848228.json")
+    assert r.status_code == 200
+    streams = r.json()["streams"]
+    assert len(streams) == 1
+    assert "正在搜索中" in streams[0]["title"]
+    assert "url" not in streams[0]
+    assert "正在搜索中" in unquote(r.headers["X-Addon-Status"])
+
+
+def test_stream_inserts_searching_notice_before_partial_results(monkeypatch):
+    """已有部分结果但后台仍在取链时，提示流放在第一条，直链保持原顺序。"""
+    svc, user = patch_service(
+        monkeypatch, [], {"imdb_id": "tt0848228", "name": "The Avengers",
+                          "name_zh": "复仇者联盟", "type": "movie",
+                          "releaseInfo": "2012"})
+    partial = {"url": "https://media.test/1.mp4",
+               "name": "drpys · 源A", "title": "The Avengers"}
+
+    async def fake_progress(*args, **kwargs):
+        return [partial], "仍在搜索更多片源，已先返回 1 条在线直链，请稍后刷新", True
+
+    monkeypatch.setattr(svc, "get_streams_with_progress", fake_progress)
+    r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0848228.json")
+    streams = r.json()["streams"]
+    assert len(streams) == 2
+    assert "正在搜索中" in streams[0]["title"]
+    assert streams[1]["url"] == "https://media.test/1.mp4"
+    assert "请稍后刷新" in unquote(r.headers["X-Addon-Status"])
+
+
+def test_stream_no_searching_notice_when_complete(monkeypatch):
+    """后台已完成时不应出现提示流。"""
+    links = [{"source": "源A", "title": "The Avengers",
+              "url": "https://media.test/1.mp4", "headers": {}, "check": None}]
+    _, user = patch_service(monkeypatch, links,
+                            {"imdb_id": "tt0848228", "name": "The Avengers",
+                             "type": "movie", "releaseInfo": "2012"})
+    r = client.get(f"/s/{user['stream_token']}/stream/movie/tt0848228.json")
+    streams = r.json()["streams"]
+    assert len(streams) == 1
+    assert all("正在搜索中" not in (s.get("title") or "") for s in streams)
+
+
 def test_stream_without_headers_skips_stremio_proxy(monkeypatch):
     """没有请求头时不能发 proxyHeaders：否则 Stremio 会改写成
     127.0.0.1:11470/proxy/d=... 走本地代理，相对路径的 HLS 可能无法播放。"""

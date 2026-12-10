@@ -142,16 +142,37 @@ class StreamService:
     async def get_streams(self, vtype: str, video_id: str,
                           user_id: str | None = None) -> tuple[list[dict], str]:
         """返回 (stremio stream 列表, 状态说明)。任何失败均返回列表不抛出。"""
+        streams, status, _searching = await self.get_streams_with_progress(
+            vtype, video_id, user_id=user_id)
+        return streams, status
+
+    async def get_streams_with_progress(
+            self, vtype: str, video_id: str,
+            user_id: str | None = None) -> tuple[list[dict], str, bool]:
+        """返回 (stream 列表, 状态说明, 是否仍在后台搜索)。
+
+        第三项供 Stremio 路由在「部分结果」或「暂时没有结果」但后台任务
+        仍在运行时，插入一条“正在搜索中，请稍后刷新”的提示流。
+        """
         if not self._drpys_available():
-            return [], "在线流媒体源未配置（管理员需启用 drpys 直链）"
+            return [], "在线流媒体源未配置（管理员需启用 drpys 直链）", False
         imdb_id, season, episode = parse_video_id(video_id)
         meta = await fetch_meta(imdb_id, vtype, self.db_path)
         if meta is None or not meta.title:
-            return [], f"TMDB 未收录 {video_id}"
-        streams = await self._drpys_streams(meta, vtype, season, episode)
-        if not streams:
-            return [], f"未找到“{meta.title}”的可播放在线直链"
-        return streams, f"已提供 {len(streams)} 条在线直链"
+            return [], f"TMDB 未收录 {video_id}", False
+        streams, searching = await self._drpys_streams_with_state(
+            meta, vtype, season, episode)
+        if searching:
+            if streams:
+                status = (f"仍在搜索更多片源，已先返回 {len(streams)} 条在线直链，"
+                          "请稍后刷新")
+            else:
+                status = "正在搜索中，请稍后刷新"
+        elif not streams:
+            status = f"未找到“{meta.title}”的可播放在线直链"
+        else:
+            status = f"已提供 {len(streams)} 条在线直链"
+        return streams, status, searching
 
     # ---- drpys 直链 ----
 
@@ -235,8 +256,20 @@ class StreamService:
     async def _drpys_streams(self, meta: VideoMeta, vtype: str,
                              season: int | None, episode: int | None) -> list[dict]:
         """用 TMDB 双语名取直链并转换为 Stremio Stream。"""
+        streams, _searching = await self._drpys_streams_with_state(
+            meta, vtype, season, episode)
+        return streams
+
+    async def _drpys_streams_with_state(
+            self, meta: VideoMeta, vtype: str,
+            season: int | None, episode: int | None) -> tuple[list[dict], bool]:
+        """同 _drpys_streams，额外返回后台取链任务是否仍在运行。
+
+        第二项为 True 时，调用方（Stremio 路由）可以在结果顶部插入一条
+        “正在搜索中，请稍后刷新”的提示流。
+        """
         if not self._drpys_available():
-            return []
+            return [], False
         seen: set = set()
         keywords: list = []
         for value in (meta.name_zh, meta.title, meta.name_en):
@@ -270,6 +303,7 @@ class StreamService:
         )
         task, progress = self._shared_drpys_task(meta, vtype, season, episode,
                                                  keywords[:2], params)
+        searching = False
         try:
             # Stremio 的 addon 请求约 10s 超时，超过就直接显示“未找到流媒体”。
             # 先最多等 deadline；超时则立刻返回已经验证通过的部分直链，共享任务
@@ -284,12 +318,13 @@ class StreamService:
                 sort_links(list(progress), keywords[:2]), per_key=1)
             log.info("drpys 取链超过 %.1fs，先返回 %d 条已确认直链并后台继续：%s",
                      DRPYS_STREAM_DEADLINE, len(partial), meta.title)
+            searching = not task.done()
             if not partial:
-                return []
+                return [], searching
             result = {"links": partial}
         except Exception as exc:
             log.warning("drpys 取链失败：%s", exc)
-            return []
+            return [], False
         candidates: list[tuple[str, dict]] = []
         seen_urls: set[str] = set()
         # search_many 会把中英文名两次搜索的结果合并，同一集可能又出现多条镜像
@@ -361,7 +396,7 @@ class StreamService:
         # 链接数超过上限，它就会整源消失，看起来像“源没启用/没结果”。
         # 先按源各取一条，再用剩余名额按原顺序补齐，最后仍按原顺序输出。
         if len(candidates) <= want:
-            return [stream for _source, stream in candidates]
+            return [stream for _source, stream in candidates], searching
         selected: set[int] = set()
         sources: set[str] = set()
         for index, (source, _stream) in enumerate(candidates):
@@ -376,4 +411,4 @@ class StreamService:
                 break
             selected.add(index)
         return [stream for index, (_source, stream) in enumerate(candidates)
-                if index in selected]
+                if index in selected], searching

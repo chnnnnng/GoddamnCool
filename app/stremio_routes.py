@@ -104,6 +104,15 @@ def _manifest() -> dict:
     return m
 
 
+def _searching_notice() -> dict:
+    """后台仍在取链时插入的提示流：Stremio 里无法播放，仅用于告知稍后刷新。
+    只带 name/title，不提供 url，避免客户端把它当直链去请求。"""
+    return {
+        "name": "drpys · 正在搜索中",
+        "title": "正在搜索中，请稍后刷新\n还有片源未检查完，稍等片刻后重新打开本页即可看到更多结果。",
+    }
+
+
 def _stream_response(streams: list[dict], status: str) -> JSONResponse:
     # 最后一道防御：stremio-core 反序列化 Stream 时 description 的 alias 就是
     # title，同一对象同时下发两字段会 duplicate field，导致整条流列表解析失败
@@ -209,8 +218,12 @@ async def user_stream(stream_token: str, vtype: str, video_id: str, request: Req
         if db.get_play_count(config.DB_PATH, user["id"]) >= slimit:
             return _stream_response(
                 [], f"今日播放次数已用完（{slimit}/{slimit}），升级 Pro 解除限制")
-    streams, status = await service.get_streams(
+    streams, status, searching = await service.get_streams_with_progress(
         vtype, video_id, user_id=user["id"])
     if streams:  # 命中可用流计一次播放（面板统计展示）
         db.incr_play_count(config.DB_PATH, user["id"])
+    if searching:
+        # 部分结果 / 暂无结果但后台仍在取链：置顶一条友好提示，避免用户
+        # 以为“这个源没启用”或“没有片源”而直接放弃。
+        streams = [_searching_notice(), *streams]
     return _stream_response(streams, status)

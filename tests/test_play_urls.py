@@ -1801,6 +1801,64 @@ async def test_stremio_fallback_returns_partial_before_deadline(
 
 
 @pytest.mark.asyncio
+async def test_get_streams_with_progress_reports_searching(
+        service_env, monkeypatch):
+    """超时后先返回部分直链时，get_streams_with_progress 必须标记仍在搜索，
+    供 Stremio 路由置顶“正在搜索中，请稍后刷新”提示。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 3, "DRPYS_CHECK": True}))
+    monkeypatch.setattr(ss, "DRPYS_STREAM_DEADLINE", 0.05)
+    links = [{"source": "源A", "title": "奥德赛",
+              "url": "https://media.test/1.mp4", "headers": {},
+              "check": {"ok": True, "status": 206, "error": None, "ms": 1}}]
+    monkeypatch.setattr(ss, "PlayUrlService",
+                        lambda db_path: _SlowPlayUrlService(links))
+    ss._drpys_inflight.clear()
+
+    async def fake_fetch_meta(*args, **kwargs):
+        return VideoMeta({"imdb_id": "tt9999999", "name": "奥德赛",
+                          "title": "奥德赛", "name_zh": "奥德赛",
+                          "type": "movie"})
+
+    monkeypatch.setattr(ss, "fetch_meta", fake_fetch_meta)
+    svc = ss.StreamService(db_path=service_env)
+    streams, status, searching = await svc.get_streams_with_progress(
+        "movie", "tt9999999")
+    assert searching is True
+    assert "仍在搜索" in status
+    assert [s["url"] for s in streams] == ["https://media.test/1.mp4"]
+    await asyncio.sleep(0.3)
+
+
+@pytest.mark.asyncio
+async def test_get_streams_with_progress_complete_not_searching(
+        service_env, monkeypatch):
+    """任务在截止线内完成时不应标记仍在搜索（避免误导用户反复刷新）。"""
+    monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
+        "DRPYS_ENABLED": True, "DRPYS_IN_STREMIO": True,
+        "DRPYS_API_PWD": "secret", "DRPYS_STREAM_LINKS": 2, "DRPYS_CHECK": False}))
+    links = [{"source": "源A", "title": "奥德赛",
+              "url": "https://media.test/1.mp4", "headers": {}, "check": None}]
+    monkeypatch.setattr(ss, "PlayUrlService",
+                        lambda db_path: _FakePlayUrlService(links))
+    ss._drpys_inflight.clear()
+
+    async def fake_fetch_meta(*args, **kwargs):
+        return VideoMeta({"imdb_id": "tt9999999", "name": "奥德赛",
+                          "title": "奥德赛", "name_zh": "奥德赛",
+                          "type": "movie"})
+
+    monkeypatch.setattr(ss, "fetch_meta", fake_fetch_meta)
+    svc = ss.StreamService(db_path=service_env)
+    streams, status, searching = await svc.get_streams_with_progress(
+        "movie", "tt9999999")
+    assert searching is False
+    assert "在线直链" in status
+    assert [s["url"] for s in streams] == ["https://media.test/1.mp4"]
+
+
+@pytest.mark.asyncio
 async def test_empty_result_cached_with_short_ttl(service_env, monkeypatch):
     """空结果也做短期缓存，避免英文名兜底每次重跑完整取链。"""
     monkeypatch.setattr(settings, "_cache", dict(settings._cache, **{
