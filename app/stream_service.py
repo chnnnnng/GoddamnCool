@@ -14,6 +14,8 @@ from .name_parser import parser as name_parser
 from .play_urls.client import (collapse_mirrors, format_label, is_playable_url,
                                is_title_relevant, parse_duration)
 from .play_urls.service import PlayUrlService, sort_links
+from .play_urls import ad_filter
+from urllib.parse import quote, urlencode
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +75,47 @@ def _drpys_meta_line(link: dict) -> str:
         if text:
             parts.append(f"{label}：{text}")
     return "元数据：" + " · ".join(parts) if parts else ""
+
+
+def _is_m3u8_url(url: str) -> bool:
+    return ".m3u8" in str(url or "").lower().split("?", 1)[0]
+
+
+def _ad_cache_key(url: str) -> str:
+    return f"m3u8ad:v1:{url}"
+
+
+async def _detect_m3u8_ad_cached(url: str, headers: dict | None, db_path: str) -> dict | None:
+    # 任一开关开启时都执行检测（去广告依赖检测结果）；展示由调用方按开关控制。
+    if not (settings.get("M3U8_AD_DETECT_ENABLED") or settings.get("M3U8_AD_FILTER_ENABLED")):
+        return None
+    if not _is_m3u8_url(url):
+        return None
+    ttl = int(settings.get("M3U8_AD_DETECT_CACHE_TTL") or 0)
+    cache_key = _ad_cache_key(url)
+    if ttl > 0:
+        from . import db
+        cached = db.get_cache(db_path, cache_key)
+        if isinstance(cached, dict) and cached.get("url") == url:
+            return cached
+    try:
+        result = await ad_filter.inspect_m3u8_ad(url, headers=headers, timeout=8.0)
+    except Exception as exc:
+        log.info("m3u8 广告检测失败：%s %s", url[:120], exc)
+        return None
+    if ttl > 0 and isinstance(result, dict):
+        from . import db
+        db.set_cache(db_path, cache_key, result, ttl)
+    return result
+
+
+def _clean_proxy_url(stream_token: str, url: str, headers: dict | None) -> str:
+    params = {"src": url, "token": stream_token}
+    path = f"/s/{stream_token}/proxy/m3u8.m3u8?{urlencode(params)}"
+    base = str(getattr(config, "BASE_URL", "") or "").rstrip("/")
+    if base:
+        return base + path
+    return path
 
 
 # 上下部/前后篇等分片标题不参与整片时长比较，否则会把正常的两段片源误杀。
@@ -148,7 +191,8 @@ class StreamService:
 
     async def get_streams_with_progress(
             self, vtype: str, video_id: str,
-            user_id: str | None = None) -> tuple[list[dict], str, bool]:
+            user_id: str | None = None,
+            stream_token: str | None = None) -> tuple[list[dict], str, bool]:
         """返回 (stream 列表, 状态说明, 是否仍在后台搜索)。
 
         第三项供 Stremio 路由在「部分结果」或「暂时没有结果」但后台任务
@@ -161,7 +205,7 @@ class StreamService:
         if meta is None or not meta.title:
             return [], f"TMDB 未收录 {video_id}", False
         streams, searching = await self._drpys_streams_with_state(
-            meta, vtype, season, episode)
+            meta, vtype, season, episode, stream_token=stream_token)
         if searching:
             if streams:
                 status = (f"仍在搜索更多片源，已先返回 {len(streams)} 条在线直链，"
@@ -254,15 +298,17 @@ class StreamService:
                    for name in names if name)
 
     async def _drpys_streams(self, meta: VideoMeta, vtype: str,
-                             season: int | None, episode: int | None) -> list[dict]:
+                             season: int | None, episode: int | None,
+                             stream_token: str | None = None) -> list[dict]:
         """用 TMDB 双语名取直链并转换为 Stremio Stream。"""
         streams, _searching = await self._drpys_streams_with_state(
-            meta, vtype, season, episode)
+            meta, vtype, season, episode, stream_token=stream_token)
         return streams
 
     async def _drpys_streams_with_state(
             self, meta: VideoMeta, vtype: str,
-            season: int | None, episode: int | None) -> tuple[list[dict], bool]:
+            season: int | None, episode: int | None,
+            stream_token: str | None = None) -> tuple[list[dict], bool]:
         """同 _drpys_streams，额外返回后台取链任务是否仍在运行。
 
         第二项为 True 时，调用方（Stremio 路由）可以在结果顶部插入一条
@@ -365,6 +411,32 @@ class StreamService:
             meta_line = _drpys_meta_line(link)
             if meta_line:
                 lines.append(meta_line)
+
+            request_headers = link.get("headers") if isinstance(link.get("headers"), dict) else None
+            ad_info = await _detect_m3u8_ad_cached(url, request_headers, self.db_path)
+            ad_detected = bool(ad_info and ad_info.get("detected"))
+            ad_conf = str((ad_info or {}).get("confidence") or "low")
+            ad_removed = False
+            clean_url = url
+            detect_on = bool(settings.get("M3U8_AD_DETECT_ENABLED"))
+            filter_on = bool(settings.get("M3U8_AD_FILTER_ENABLED"))
+            if ad_detected:
+                if detect_on:
+                    lines.append("含广告")
+                can_proxy_clean = bool(stream_token) and not (request_headers)
+                if filter_on and ad_conf == "high" and can_proxy_clean:
+                    clean_url = _clean_proxy_url(stream_token, url, request_headers)
+                    ad_removed = True
+                    lines.append("已为您去除广告")
+                elif filter_on and ad_conf == "high" and request_headers:
+                    if not detect_on:
+                        lines.append("含广告")
+                    lines.append("未去除广告（需特殊请求头）")
+                elif filter_on and ad_conf != "high":
+                    if not detect_on:
+                        lines.append("含广告")
+                    lines.append("未去除广告（置信度不足）")
+
             # 注意：Stremio core 用 serde 反序列化 Stream，其中 description 带
             # `alias = "title"`；两者同时出现会触发 duplicate field 错误，导致整个
             # streams 数组解析失败（客户端显示“未找到流媒体”）。Nuvio 等宽松解析
@@ -382,12 +454,16 @@ class StreamService:
             # 就会把直链改写成 127.0.0.1:11470/proxy/d=... 走本地代理；而代理转发
             # 相对路径的 HLS（master → 变体、跨域分片）容易失败。源本身不要求任何
             # 请求头时不要发这个字段，让 Stremio 像 Nuvio 一样直接播放。
-            request_headers = link.get("headers")
-            if isinstance(request_headers, dict) and request_headers:
+            if isinstance(request_headers, dict) and request_headers and not ad_removed:
                 hints["proxyHeaders"] = {"request": request_headers}
+            stream_name = f"drpys · {source}"[:80]
+            if ad_removed:
+                stream_name = f"drpys · {source} · 去广告"[:80]
+            elif ad_detected and detect_on:
+                stream_name = f"drpys · {source} · 含广告"[:80]
             candidates.append((source, {
-                "url": url,
-                "name": f"drpys · {source}"[:80],
+                "url": clean_url,
+                "name": stream_name,
                 "title": title,
                 "behaviorHints": hints,
             }))

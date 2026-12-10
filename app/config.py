@@ -125,6 +125,12 @@ DRPYS_CACHE_TTL: float = float(os.environ.get("DRPYS_CACHE_TTL", str(24 * 3600))
 # Stremio 每次最多返回几条 drpys 直链
 DRPYS_STREAM_LINKS: int = int(os.environ.get("DRPYS_STREAM_LINKS", "3"))
 
+# M3U8 插播广告检测/去除（实验）：检测仅标记，去除会通过本地代理重写播放列表
+M3U8_AD_DETECT_ENABLED: bool = os.environ.get("M3U8_AD_DETECT_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+M3U8_AD_FILTER_ENABLED: bool = os.environ.get("M3U8_AD_FILTER_ENABLED", "0").lower() in ("1", "true", "yes", "on")
+# 检测结果缓存秒数（0 关闭）
+M3U8_AD_DETECT_CACHE_TTL: int = int(os.environ.get("M3U8_AD_DETECT_CACHE_TTL", "1800"))
+
 # API 调用详细日志（admin 查看完整 request/response 时用）
 # False=关闭, meta 只存 kind/endpoint/success 等基础字段；True=存完整 request/response 摘要
 API_LOG_DETAILS: bool = os.environ.get("API_LOG_DETAILS", "false").lower() in ("1", "true", "yes", "on")

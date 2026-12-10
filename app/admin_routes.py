@@ -143,7 +143,9 @@ async def get_config(request: Request):
         value = settings.get(key)
         if key in _MASKED_SECRET_KEYS and value:
             value = _masked(value)  # API 密码回显打码，不暴露任何字符
-        items.append({"key": key, "value": value,
+        typ = settings.EDITABLE[key]
+        type_name = {bool: 'bool', int: 'int', float: 'float', str: 'str'}.get(typ, 'str')
+        items.append({"key": key, "value": value, "type": type_name,
                       "meta": settings.SETTINGS_META.get(key, "")})
     return {"config": items}
 

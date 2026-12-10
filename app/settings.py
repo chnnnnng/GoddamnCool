@@ -59,6 +59,9 @@ EDITABLE: dict[str, type] = {
     "DRPYS_REPORT_USAGE": bool,     # 是否上报源可用度
     "DRPYS_CACHE_TTL": float,       # 直链缓存秒数（0 关闭）
     "DRPYS_STREAM_LINKS": int,      # Stremio 每次最多返回几条直链
+    "M3U8_AD_DETECT_ENABLED": bool, # M3U8 插播广告检测开关（只检测/标记，不改播放）
+    "M3U8_AD_FILTER_ENABLED": bool, # M3U8 插播广告去除开关（通过代理重写m3u8）
+    "M3U8_AD_DETECT_CACHE_TTL": int, # M3U8 广告检测缓存秒数（0 关闭）
 }
 
 # 允许留空的字符串配置（留空含义见 META）
@@ -116,6 +119,9 @@ SETTINGS_META: dict[str, str] = {
     "DRPYS_REPORT_USAGE": "是否把产出直链的源上报 drpys 供排序（失败不影响取链）",
     "DRPYS_CACHE_TTL": "直链缓存秒数（默认 86400，即 24 小时；0 表示关闭）",
     "DRPYS_STREAM_LINKS": "Stremio 每次最多返回几条 drpys 直链",
+    "M3U8_AD_DETECT_ENABLED": "M3U8 插播广告检测（开启后会探测播放列表并在 Stremio 流标题中提示；不改变原始播放链接）",
+    "M3U8_AD_FILTER_ENABLED": "M3U8 插播广告去除（实验；开启后对高置信度插播广告返回本地代理清洗后的播放链接）",
+    "M3U8_AD_DETECT_CACHE_TTL": "M3U8 广告检测结果缓存秒数（默认 1800；0 关闭）",
 }
 
 _cache: dict = {}

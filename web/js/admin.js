@@ -173,11 +173,33 @@
   // ---- 运行时配置 ----
 
   function configInput(item) {
+    var t = item.type || (typeof item.value === 'boolean' ? 'bool' : (typeof item.value === 'number' ? 'number' : 'str'));
+    if (t === 'bool' || typeof item.value === 'boolean') {
+      var wrap = document.createElement('label');
+      wrap.style.display = 'flex';
+      wrap.style.alignItems = 'center';
+      wrap.style.gap = '8px';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.id = 'cfg-' + item.key;
+      cb.checked = !!item.value;
+      cb.style.width = 'auto';
+      wrap.appendChild(cb);
+      var txt = document.createElement('span');
+      txt.className = 'meta';
+      txt.textContent = item.value ? '已开启' : '已关闭';
+      cb.addEventListener('change', function(){ txt.textContent = cb.checked ? '已开启' : '已关闭'; });
+      wrap.appendChild(txt);
+      wrap._cfgType = 'bool';
+      return wrap;
+    }
     var input = document.createElement('input');
     input.id = 'cfg-' + item.key;
     input.value = item.value === null || item.value === undefined ? '' : String(item.value);
-    if (typeof item.value === 'number') input.type = 'number';
-    input.step = 'any';
+    if (t === 'int' || t === 'float' || typeof item.value === 'number') input.type = 'number';
+    if (t === 'int') input.step = '1';
+    else input.step = 'any';
+    input._cfgType = t;
     return input;
   }
 
@@ -201,15 +223,22 @@
 
   document.getElementById('cfg-save').addEventListener('click', function () {
     var updates = {};
-    document.querySelectorAll('#config-rows input').forEach(function (input) {
+    document.querySelectorAll('#config-rows [id^="cfg-"]').forEach(function (input) {
       var key = input.id.slice(4);
+      if (input.type === 'checkbox') {
+        updates[key] = !!input.checked;
+        return;
+      }
       var raw = input.value.trim();
-      updates[key] = input.type === 'number' ? Number(raw) : raw;
+      var t = input._cfgType || (input.type === 'number' ? 'number' : 'str');
+      if (t === 'int') updates[key] = raw === '' ? 0 : parseInt(raw, 10);
+      else if (t === 'float' || (t === 'number')) updates[key] = raw === '' ? 0 : Number(raw);
+      else updates[key] = raw;
     });
     api('/api/admin/config', { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates) })
-      .then(function () { showMsg('配置已保存并生效', true); })
+      .then(function () { showMsg('配置已保存并生效', true); loadConfig(); })
       .catch(function (e) { showMsg(e.message, false); });
   });
 

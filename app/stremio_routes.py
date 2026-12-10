@@ -8,12 +8,13 @@ import logging
 from urllib.parse import parse_qsl, quote
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from . import config, db, settings
 from .meta import catalogs
 from .meta import service as meta_service
 from .stream_service import StreamService
+from .play_urls import ad_filter
 
 router = APIRouter()
 service = StreamService()
@@ -219,7 +220,7 @@ async def user_stream(stream_token: str, vtype: str, video_id: str, request: Req
             return _stream_response(
                 [], f"今日播放次数已用完（{slimit}/{slimit}），升级 Pro 解除限制")
     streams, status, searching = await service.get_streams_with_progress(
-        vtype, video_id, user_id=user["id"])
+        vtype, video_id, user_id=user["id"], stream_token=stream_token)
     if streams:  # 命中可用流计一次播放（面板统计展示）
         db.incr_play_count(config.DB_PATH, user["id"])
     if searching:
@@ -227,3 +228,33 @@ async def user_stream(stream_token: str, vtype: str, video_id: str, request: Req
         # 以为“这个源没启用”或“没有片源”而直接放弃。
         streams = [_searching_notice(), *streams]
     return _stream_response(streams, status)
+
+
+@router.get("/s/{stream_token}/proxy/m3u8.m3u8")
+async def proxy_clean_m3u8(stream_token: str, request: Request):
+    """按用户 token 代理并清洗 m3u8 插播广告（高置信度）。"""
+    user = db.get_user_by_stream_token(config.DB_PATH, stream_token)
+    if not user or user["disabled"]:
+        return JSONResponse({"detail": "Add-on 地址无效或账号已禁用"}, status_code=404)
+    if not settings.get("M3U8_AD_FILTER_ENABLED"):
+        return JSONResponse({"detail": "M3U8 去广告功能未开启"}, status_code=403)
+    src = (request.query_params.get("src") or "").strip()
+    if not src:
+        return JSONResponse({"detail": "缺少 src"}, status_code=400)
+    # 仅允许 http(s) m3u8
+    lower = src.lower().split("?", 1)[0]
+    if not (lower.startswith("http://") or lower.startswith("https://")) or not lower.endswith(".m3u8"):
+        return JSONResponse({"detail": "src 必须是 http(s) m3u8 链接"}, status_code=400)
+    result = await ad_filter.rewrite_m3u8_text(src, headers=None, timeout=12.0, min_confidence="high")
+    if not result.get("ok"):
+        return JSONResponse({"detail": "拉取或清洗失败", "error": result.get("error")}, status_code=502)
+    body = result.get("media_playlist") or "#EXTM3U\n#EXT-X-ENDLIST\n"
+    headers = {
+        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Ad-Filter": "applied" if result.get("changed") else "no-change",
+    }
+    removed = result.get("removed_splices") or []
+    if removed:
+        headers["X-Ad-Removed-Segments"] = str(sum(1 for _ in removed))
+    return Response(content=body, media_type="application/vnd.apple.mpegurl", headers=headers)
